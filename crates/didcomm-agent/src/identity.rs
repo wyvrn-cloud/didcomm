@@ -13,7 +13,8 @@ use askar_crypto::alg::{ed25519::Ed25519KeyPair, x25519::X25519KeyPair};
 use askar_crypto::jwk::{FromJwk, ToJwk};
 use askar_crypto::repr::KeyGen;
 use didcomm_quickstart::{
-    authentication_public_multikey, did_for_keys, key_agreement_public_multikey,
+    authentication_public_multikey, did_for_keys, did_for_keys_accepting,
+    key_agreement_public_multikey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -84,11 +85,39 @@ impl Identity {
         )?)
     }
 
+    /// [`did`](Self::did), with `accept` as its `DIDCommMessaging` service's `accept`
+    /// list (in order of preference) instead of the default `["didcomm/v2+cbor",
+    /// "didcomm/v2"]`: e.g. `["didcomm/v2"]` for an agent that wants only plain
+    /// DIDComm v2 sent to it. Peers pick the first entry they support
+    /// (`didcomm_core::crypto::Encoding::for_accept`). A different list makes a
+    /// different DID.
+    pub fn did_accepting(
+        &self,
+        endpoint_uri: &str,
+        accept: &[&str],
+    ) -> Result<String, IdentityError> {
+        Ok(did_for_keys_accepting(
+            &self.verification_key,
+            &self.key_agreement_key,
+            endpoint_uri,
+            accept,
+        )?)
+    }
+
     /// A DID document for this identity under a DID it doesn't derive itself, e.g. a
     /// `did:web` whose document the agent publishes: the same layout as
     /// [`did`](Self::did)'s (authentication key `#key-1`, key-agreement key `#key-2`,
-    /// one `DIDCommMessaging` service at `endpoint_uri`), with absolute ids.
+    /// one `DIDCommMessaging` service at `endpoint_uri`), with absolute ids. Its
+    /// service accepts plain DIDComm v2 only; [`did_document_accepting`](Self::did_document_accepting)
+    /// says otherwise.
     pub fn did_document(&self, did: &str, endpoint_uri: &str) -> Value {
+        self.did_document_accepting(did, endpoint_uri, &["didcomm/v2"])
+    }
+
+    /// [`did_document`](Self::did_document), with `accept` as its `DIDCommMessaging`
+    /// service's `accept` list (in order of preference): `["didcomm/v2+cbor",
+    /// "didcomm/v2"]` to be sent the `didcomm/v2+cbor` profile by peers that have it.
+    pub fn did_document_accepting(&self, did: &str, endpoint_uri: &str, accept: &[&str]) -> Value {
         serde_json::json!({
             "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
             "id": did,
@@ -113,7 +142,7 @@ impl Identity {
                 "type": "DIDCommMessaging",
                 "serviceEndpoint": {
                     "uri": endpoint_uri,
-                    "accept": ["didcomm/v2"],
+                    "accept": accept,
                     "routingKeys": [],
                 },
             }],

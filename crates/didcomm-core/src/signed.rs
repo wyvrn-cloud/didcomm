@@ -100,7 +100,7 @@ pub async fn sign<S: SigningService>(
                 payload: plaintext.to_vec(),
                 signature,
             }
-            .to_cbor()?)
+            .into_cbor()?)
         }
     }
 }

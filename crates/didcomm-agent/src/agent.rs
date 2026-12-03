@@ -4,6 +4,7 @@
 use std::sync::RwLock;
 
 use didcomm_core::messaging::MessagingError;
+use didcomm_core::plaintext::Binaries;
 use didcomm_core::secrets::InMemorySecretsManager;
 use didcomm_quickstart::{default_resolver, setup_with_key_agreement_kid, DefaultDIDCommMessaging};
 use didcomm_v1::messaging::{V1DIDCommMessaging, V1MessagingError};
@@ -321,6 +322,9 @@ pub struct Agent {
     /// The most of a body read as a reply on the connection: [`MAX_REPLY_BODY_BYTES`]
     /// unless [`with_max_reply_bytes`](Self::with_max_reply_bytes) says otherwise.
     max_reply_bytes: usize,
+    /// The `accept` list of the DIDs this agent derives ([`with_endpoint_accepting`](Self::with_endpoint_accepting));
+    /// `None` for [`Identity::did`]'s default.
+    accept: Option<Vec<String>>,
     pub(crate) mediation: RwLock<Option<Mediation>>,
     pub(crate) v1_mediation: RwLock<Option<V1Mediation>>,
     pub(crate) connections: RwLock<ConnectionBook>,
@@ -339,6 +343,36 @@ impl Agent {
     pub fn with_endpoint(identity: Identity, endpoint_uri: &str) -> Result<Self, AgentError> {
         let did = identity.did(endpoint_uri)?;
         Ok(Self::with_did(identity, &did).with_v1_endpoint(endpoint_uri))
+    }
+
+    /// [`with_endpoint`](Self::with_endpoint) ([`NO_ENDPOINT`] for one like
+    /// [`new`](Self::new)'s), with the DIDs this agent derives -- this one, and the
+    /// one [`mediate`](Self::mediate) makes -- advertising `accept` (in order of
+    /// preference; see [`Identity::did_accepting`]) rather than the default
+    /// `["didcomm/v2+cbor", "didcomm/v2"]`. A peer sending to it, `pack_reply` and
+    /// `pack_direct` included, uses the first of `didcomm/v2+cbor` (COSE envelope,
+    /// CBOR plaintext, attachment bytes raw) and `didcomm/v2` (JSON) the list names.
+    pub fn with_endpoint_accepting(
+        identity: Identity,
+        endpoint_uri: &str,
+        accept: &[&str],
+    ) -> Result<Self, AgentError> {
+        let did = identity.did_accepting(endpoint_uri, accept)?;
+        let mut agent = Self::with_did(identity, &did).with_v1_endpoint(endpoint_uri);
+        agent.accept = Some(accept.iter().map(|a| a.to_string()).collect());
+        Ok(agent)
+    }
+
+    /// This identity's DID with `endpoint_uri` as its endpoint, advertising this
+    /// agent's `accept` list.
+    pub(crate) fn did_at(&self, endpoint_uri: &str) -> Result<String, IdentityError> {
+        match &self.accept {
+            Some(accept) => {
+                let accept: Vec<&str> = accept.iter().map(String::as_str).collect();
+                self.identity.did_accepting(endpoint_uri, &accept)
+            }
+            None => self.identity.did(endpoint_uri),
+        }
     }
 
     /// An agent known by a DID it doesn't derive from its keys -- typically a `did:web`
@@ -363,6 +397,7 @@ impl Agent {
             post_http: default_post_client(),
             features: Features::standard(),
             max_reply_bytes: MAX_REPLY_BODY_BYTES,
+            accept: None,
             mediation: RwLock::new(None),
             v1_mediation: RwLock::new(None),
             connections: RwLock::new(ConnectionBook::default()),
@@ -488,6 +523,27 @@ impl Agent {
         self.request_as(&self.did_for(to), to, message).await
     }
 
+    /// [`request`](Self::request), keeping the reply's attachment bytes out of its
+    /// message: a reply in the `didcomm/v2+cbor` profile has each top-level
+    /// attachment's raw `data.binary` moved into the returned [`Binaries`] by
+    /// attachment `id`, with no base64 made for it (a JSON reply's attachments keep
+    /// their `data.base64`). Read an attachment's bytes from either with
+    /// [`Binaries::attachment_bytes`]. The reply is read no further than
+    /// [`max_reply_bytes`](Self::max_reply_bytes), as for `request`.
+    pub async fn request_keeping_binaries(
+        &self,
+        to: &str,
+        message: &Value,
+    ) -> Result<(Received, Binaries), AgentError> {
+        self.request_as_reading(
+            &self.did_for(to),
+            to,
+            message,
+            ReadBack::ReplyKeepingBinaries,
+        )
+        .await
+    }
+
     /// [`send`](Self::send) from a specific one of this agent's DIDs (e.g.
     /// [`base_did`](Self::base_did) after mediation) rather than [`did`](Self::did).
     pub async fn send_as(
@@ -496,8 +552,10 @@ impl Agent {
         to: &str,
         message: &Value,
     ) -> Result<Option<Received>, AgentError> {
-        self.send_as_reading(from, to, message, ReadBack::Reply)
-            .await
+        Ok(self
+            .send_as_reading(from, to, message, ReadBack::Reply)
+            .await?
+            .map(|(received, _)| received))
     }
 
     /// [`send_as`](Self::send_as), reading what comes back as `read_back` says.
@@ -507,7 +565,7 @@ impl Agent {
         to: &str,
         message: &Value,
         read_back: ReadBack,
-    ) -> Result<Option<Received>, AgentError> {
+    ) -> Result<Option<(Received, Binaries)>, AgentError> {
         let read_back = read_back.unless_unasked(message);
         let version = DidcommVersion::of_message(message);
         let connection = self.connection(to);
@@ -526,9 +584,10 @@ impl Agent {
                 .as_ref()
                 .map(|c| self.my_v1_verkey(c))
                 .unwrap_or_else(|| self.v1_verkey());
-            return self
+            return Ok(self
                 .send_v1_reading(&service, message, &from, read_back)
-                .await;
+                .await?
+                .map(|received| (received, Binaries::new())));
         }
         let to = connection
             .and_then(|c| c.their_did)
@@ -541,7 +600,7 @@ impl Agent {
         // The media type pack() actually produced: JSON or COSE, negotiated per recipient.
         let content_type = didcomm_core::jwe::peek_typ(&packed.message)
             .unwrap_or_else(|_| "application/didcomm-encrypted+json".to_string());
-        self.post(&uri, &content_type, packed.message, read_back)
+        self.post_reading(&uri, &content_type, packed.message, read_back)
             .await
     }
 
@@ -558,6 +617,21 @@ impl Agent {
         packed: Vec<u8>,
         read_back: ReadBack,
     ) -> Result<Option<Received>, AgentError> {
+        Ok(self
+            .post_reading(uri, content_type, packed, read_back)
+            .await?
+            .map(|(received, _)| received))
+    }
+
+    /// [`post`](Self::post), with the reply's [`Binaries`] when `read_back` is
+    /// [`ReadBack::ReplyKeepingBinaries`] (empty otherwise).
+    async fn post_reading(
+        &self,
+        uri: &str,
+        content_type: &str,
+        packed: Vec<u8>,
+        read_back: ReadBack,
+    ) -> Result<Option<(Received, Binaries)>, AgentError> {
         let uri = uri.to_string();
         let mut response = self
             .post_http
@@ -599,7 +673,10 @@ impl Agent {
             let shown = shown(&body[..body.len().min(MAX_ERROR_BODY_BYTES)]);
             return Err(AgentError::NotDidcomm { uri, body: shown });
         }
-        Ok(Some(self.receive(&body).await?))
+        if read_back == ReadBack::ReplyKeepingBinaries {
+            return Ok(Some(self.receive_keeping_binaries(&body).await?));
+        }
+        Ok(Some((self.receive(&body).await?, Binaries::new())))
     }
 
     /// [`request`](Self::request) from a specific one of this agent's DIDs.
@@ -609,6 +686,20 @@ impl Agent {
         to: &str,
         message: &Value,
     ) -> Result<Received, AgentError> {
+        Ok(self
+            .request_as_reading(from, to, message, ReadBack::Reply)
+            .await?
+            .0)
+    }
+
+    /// [`request_as`](Self::request_as), reading the reply as `read_back` says.
+    async fn request_as_reading(
+        &self,
+        from: &str,
+        to: &str,
+        message: &Value,
+        read_back: ReadBack,
+    ) -> Result<(Received, Binaries), AgentError> {
         let mut message = message.clone();
         let v1 = DidcommVersion::of_message(&message) == DidcommVersion::V1;
         let headers = message.as_object_mut().ok_or(AgentError::NotAnObject)?;
@@ -637,8 +728,8 @@ impl Agent {
             .unwrap_or_default()
             .to_string();
 
-        let reply = self
-            .send_as(from, to, &message)
+        let (reply, binaries) = self
+            .send_as_reading(from, to, &message, read_back)
             .await?
             .ok_or_else(|| AgentError::NoReply {
                 to: to.to_string(),
@@ -655,7 +746,7 @@ impl Agent {
                 });
             }
         }
-        Ok(reply)
+        Ok((reply, binaries))
     }
 
     /// Unpack a message received by any means (an HTTP request body, a pickup
@@ -666,6 +757,29 @@ impl Agent {
             return self.receive_v1(packed).await;
         }
         let unpacked = self.dmp.unpack_verified(packed).await?;
+        Self::received_v2(unpacked)
+    }
+
+    /// [`receive`](Self::receive), keeping a `didcomm/v2+cbor` message's attachment
+    /// bytes out of [`Received::message`]: each top-level attachment's raw
+    /// `data.binary` comes back in [`Binaries`], by attachment `id`, with no base64
+    /// made for it. A JSON message (and any DIDComm v1 one) keeps its `data.base64`,
+    /// and its `Binaries` are empty; [`Binaries::attachment_bytes`] reads either.
+    pub async fn receive_keeping_binaries(
+        &self,
+        packed: &[u8],
+    ) -> Result<(Received, Binaries), AgentError> {
+        if v1::is_v1_packed(packed) {
+            return Ok((self.receive_v1(packed).await?, Binaries::new()));
+        }
+        let mut unpacked = self.dmp.unpack_verified_keeping_binaries(packed).await?;
+        let binaries = std::mem::take(&mut unpacked.binaries);
+        Ok((Self::received_v2(unpacked)?, binaries))
+    }
+
+    fn received_v2(
+        unpacked: didcomm_core::messaging::UnpackResult,
+    ) -> Result<Received, AgentError> {
         Ok(Received {
             message: unpacked.message().map_err(MessagingError::from)?,
             sender: unpacked
@@ -784,6 +898,39 @@ impl Agent {
         let from = did_of(&received.recipient_kid);
         Ok(self.dmp.pack_direct(reply, to, Some(from)).await?.message)
     }
+
+    /// [`pack_reply`](Self::pack_reply), with attachment bytes held beside `reply`
+    /// rather than in it: each top-level attachment whose `id` is in `binaries` carries
+    /// those bytes -- raw `data.binary` when the sender's DID accepts
+    /// `didcomm/v2+cbor` (no base64 made), `data.base64` when it takes only plain
+    /// DIDComm v2. For a server answering on the connection with a large attachment
+    /// (see `DIDCommMessaging::pack_direct_with_binaries`). DIDComm v2 only: a v1
+    /// reply with `binaries` is refused ([`AgentError::Attachment`]).
+    pub async fn pack_reply_with_binaries(
+        &self,
+        received: &Received,
+        reply: &Value,
+        binaries: Binaries,
+    ) -> Result<Vec<u8>, AgentError> {
+        if received.version == DidcommVersion::V1 {
+            if !binaries.is_empty() {
+                return Err(AgentError::Attachment(
+                    "binaries beside a message are DIDComm v2 only".into(),
+                ));
+            }
+            return self.pack_reply_v1(received, reply);
+        }
+        let to = received
+            .sender
+            .as_deref()
+            .ok_or(AgentError::NoReturnAddress)?;
+        let from = did_of(&received.recipient_kid);
+        Ok(self
+            .dmp
+            .pack_direct_with_binaries(reply, binaries, to, Some(from))
+            .await?
+            .message)
+    }
 }
 
 /// How long the default HTTP client waits for a whole request (connect, send, and the
@@ -896,6 +1043,9 @@ pub fn get_redirect_policy() -> reqwest::redirect::Policy {
 pub(crate) enum ReadBack {
     /// A message on the same connection: unpacked and returned.
     Reply,
+    /// [`Reply`](Self::Reply), with a CBOR message's attachment bytes kept beside it
+    /// ([`Agent::receive_keeping_binaries`]).
+    ReplyKeepingBinaries,
     /// Nothing is expected: read up to the cap and let go.
     Ignore,
 }
@@ -911,8 +1061,8 @@ impl ReadBack {
             DidcommVersion::V1 => &message["~transport"]["return_route"],
             DidcommVersion::V2 => &message["return_route"],
         };
-        if self == ReadBack::Reply && matches!(asked.as_str(), Some("all" | "thread")) {
-            ReadBack::Reply
+        if self != ReadBack::Ignore && matches!(asked.as_str(), Some("all" | "thread")) {
+            self
         } else {
             ReadBack::Ignore
         }

@@ -287,8 +287,10 @@ impl CoseEncrypt {
         let CborValue::Array(items) = value else {
             return Err(CoseError::Invalid("COSE_Encrypt is not an array"));
         };
-        let [CborValue::Bytes(protected_bytes), unprotected, CborValue::Bytes(ciphertext), CborValue::Array(recipients)] =
-            items.as_slice()
+        // Taken apart, not copied out of: the ciphertext may be megabytes.
+        let Ok::<[CborValue; 4], _>(
+            [CborValue::Bytes(protected_bytes), unprotected, CborValue::Bytes(ciphertext), CborValue::Array(recipients)],
+        ) = items.try_into()
         else {
             return Err(CoseError::Invalid(
                 "COSE_Encrypt must be [bstr, map, bstr, [+recipient]]",
@@ -298,10 +300,10 @@ impl CoseEncrypt {
             return Err(CoseError::Invalid("COSE_Encrypt has no recipients"));
         }
         Ok(Self {
-            protected: HeaderMap::from_protected_bytes(protected_bytes)?,
-            protected_bytes: protected_bytes.clone(),
-            unprotected: HeaderMap::from_value(unprotected)?,
-            ciphertext: ciphertext.clone(),
+            protected: HeaderMap::from_protected_bytes(&protected_bytes)?,
+            protected_bytes,
+            unprotected: HeaderMap::from_value(&unprotected)?,
+            ciphertext,
             recipients: recipients
                 .iter()
                 .map(CoseRecipient::from_value)
@@ -311,12 +313,18 @@ impl CoseEncrypt {
 
     /// Serialize as a tagged `COSE_Encrypt`.
     pub fn to_cbor(&self) -> Result<Vec<u8>, CoseError> {
+        self.clone().into_cbor()
+    }
+
+    /// [`to_cbor`](Self::to_cbor), moving the ciphertext into the encoding rather
+    /// than copying it first.
+    pub fn into_cbor(self) -> Result<Vec<u8>, CoseError> {
         to_vec(&CborValue::Tag(
             TAG_COSE_ENCRYPT,
             Box::new(CborValue::Array(vec![
-                CborValue::Bytes(self.protected_bytes.clone()),
-                CborValue::Map(self.unprotected.0.clone()),
-                CborValue::Bytes(self.ciphertext.clone()),
+                CborValue::Bytes(self.protected_bytes),
+                CborValue::Map(self.unprotected.0),
+                CborValue::Bytes(self.ciphertext),
                 CborValue::Array(
                     self.recipients
                         .iter()
@@ -459,8 +467,9 @@ impl CoseSign1 {
         let CborValue::Array(items) = value else {
             return Err(CoseError::Invalid("COSE_Sign1 is not an array"));
         };
-        let [CborValue::Bytes(protected_bytes), unprotected, CborValue::Bytes(payload), CborValue::Bytes(signature)] =
-            items.as_slice()
+        let Ok::<[CborValue; 4], _>(
+            [CborValue::Bytes(protected_bytes), unprotected, CborValue::Bytes(payload), CborValue::Bytes(signature)],
+        ) = items.try_into()
         else {
             // A nil payload would be detached content -- not used for DIDComm messages.
             return Err(CoseError::Invalid(
@@ -468,22 +477,28 @@ impl CoseSign1 {
             ));
         };
         Ok(Self {
-            protected: HeaderMap::from_protected_bytes(protected_bytes)?,
-            protected_bytes: protected_bytes.clone(),
-            unprotected: HeaderMap::from_value(unprotected)?,
-            payload: payload.clone(),
-            signature: signature.clone(),
+            protected: HeaderMap::from_protected_bytes(&protected_bytes)?,
+            protected_bytes,
+            unprotected: HeaderMap::from_value(&unprotected)?,
+            payload,
+            signature,
         })
     }
 
     pub fn to_cbor(&self) -> Result<Vec<u8>, CoseError> {
+        self.clone().into_cbor()
+    }
+
+    /// [`to_cbor`](Self::to_cbor), moving the payload into the encoding rather than
+    /// copying it first.
+    pub fn into_cbor(self) -> Result<Vec<u8>, CoseError> {
         to_vec(&CborValue::Tag(
             TAG_COSE_SIGN1,
             Box::new(CborValue::Array(vec![
-                CborValue::Bytes(self.protected_bytes.clone()),
-                CborValue::Map(self.unprotected.0.clone()),
-                CborValue::Bytes(self.payload.clone()),
-                CborValue::Bytes(self.signature.clone()),
+                CborValue::Bytes(self.protected_bytes),
+                CborValue::Map(self.unprotected.0),
+                CborValue::Bytes(self.payload),
+                CborValue::Bytes(self.signature),
             ])),
         ))
     }
@@ -512,6 +527,9 @@ pub enum CoseKind {
 
 /// Classify a CBOR-encoded DIDComm message without fully parsing it.
 pub fn classify(message: &[u8]) -> Result<CoseKind, CoseError> {
+    if let Some(kind) = classify_by_heads(message) {
+        return Ok(kind);
+    }
     match from_slice(message)? {
         CborValue::Tag(TAG_COSE_ENCRYPT, _) => Ok(CoseKind::Encrypt),
         CborValue::Tag(TAG_COSE_SIGN1, _) => Ok(CoseKind::Sign1),
@@ -521,6 +539,77 @@ pub fn classify(message: &[u8]) -> Result<CoseKind, CoseError> {
         }
         CborValue::Array(items) if items.len() == 4 => Ok(CoseKind::Sign1),
         _ => Err(CoseError::Invalid("not a DIDComm CBOR message")),
+    }
+}
+
+/// [`classify`] from CBOR item heads alone, stepping over byte and text strings
+/// rather than reading them in (a message may carry megabytes, and is classified
+/// more than once on its way through `unpack`). The whole message is walked, so one
+/// that isn't well-formed CBOR, or uses indefinite lengths, gives `None` and is left
+/// to a full parse.
+fn classify_by_heads(message: &[u8]) -> Option<CoseKind> {
+    if skip_item(message, 0, 0)? != message.len() {
+        return None;
+    }
+    let (major, arg, next) = item_head(message, 0)?;
+    match (major, arg) {
+        (6, TAG_COSE_ENCRYPT) => Some(CoseKind::Encrypt),
+        (6, TAG_COSE_SIGN1) => Some(CoseKind::Sign1),
+        (5, _) => Some(CoseKind::Plaintext),
+        (4, 4) => {
+            let mut at = next;
+            for _ in 0..3 {
+                at = skip_item(message, at, 1)?;
+            }
+            match item_head(message, at)? {
+                (4, _, _) => Some(CoseKind::Encrypt),
+                _ => Some(CoseKind::Sign1),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A CBOR item's head at `at`: major type, argument, and where what follows it
+/// starts. `None` for an indefinite length, a reserved value, or a short message.
+fn item_head(bytes: &[u8], at: usize) -> Option<(u8, u64, usize)> {
+    let first = *bytes.get(at)?;
+    let (major, info) = (first >> 5, first & 0x1f);
+    let width = match info {
+        0..=23 => return Some((major, u64::from(info), at + 1)),
+        24 => 1,
+        25 => 2,
+        26 => 4,
+        27 => 8,
+        _ => return None,
+    };
+    let argument = bytes.get(at + 1..at + 1 + width)?;
+    let arg = argument
+        .iter()
+        .fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    Some((major, arg, at + 1 + width))
+}
+
+/// Where the CBOR item at `at` ends, without reading its contents.
+fn skip_item(bytes: &[u8], at: usize, depth: usize) -> Option<usize> {
+    if depth > 128 {
+        return None;
+    }
+    let (major, arg, next) = item_head(bytes, at)?;
+    match major {
+        2 | 3 => next
+            .checked_add(usize::try_from(arg).ok()?)
+            .filter(|end| *end <= bytes.len()),
+        4 | 5 => {
+            let items = if major == 5 { arg.checked_mul(2)? } else { arg };
+            let mut at = next;
+            for _ in 0..items {
+                at = skip_item(bytes, at, depth + 1)?;
+            }
+            Some(at)
+        }
+        6 => skip_item(bytes, next, depth + 1),
+        _ => Some(next),
     }
 }
 
@@ -549,6 +638,55 @@ pub(crate) fn to_vec(value: &CborValue) -> Result<Vec<u8>, CoseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reading only item heads classifies as a full parse does, and leaves anything
+    /// malformed or truncated to it.
+    #[test]
+    fn classify_by_heads_agrees_with_a_full_parse() {
+        let encrypt = CborValue::Tag(
+            TAG_COSE_ENCRYPT,
+            Box::new(CborValue::Array(vec![
+                CborValue::Bytes(vec![0xa0]),
+                CborValue::Map(vec![]),
+                CborValue::Bytes(vec![9; 70_000]),
+                CborValue::Array(vec![CborValue::Array(vec![])]),
+            ])),
+        );
+        let sign1 = CborValue::Tag(
+            TAG_COSE_SIGN1,
+            Box::new(CborValue::Array(vec![
+                CborValue::Bytes(vec![]),
+                CborValue::Map(vec![(int(1), CborValue::Text("x".repeat(300)))]),
+                CborValue::Bytes(vec![1; 300]),
+                CborValue::Bytes(vec![2; 64]),
+            ])),
+        );
+        let untag_value = |v: &CborValue| match v {
+            CborValue::Tag(_, inner) => (**inner).clone(),
+            other => other.clone(),
+        };
+        let plaintext = CborValue::Map(vec![(
+            CborValue::Text("body".into()),
+            CborValue::Float(1.5),
+        )]);
+        for (value, kind) in [
+            (encrypt.clone(), CoseKind::Encrypt),
+            (untag_value(&encrypt), CoseKind::Encrypt),
+            (sign1.clone(), CoseKind::Sign1),
+            (untag_value(&sign1), CoseKind::Sign1),
+            (plaintext, CoseKind::Plaintext),
+        ] {
+            let bytes = to_vec(&value).unwrap();
+            assert_eq!(classify_by_heads(&bytes), Some(kind));
+            assert_eq!(classify(&bytes).unwrap(), kind);
+            assert_eq!(classify_by_heads(&bytes[..bytes.len() - 1]), None);
+            assert!(classify(&bytes[..bytes.len() - 1]).is_err());
+        }
+        assert_eq!(
+            classify_by_heads(&to_vec(&CborValue::Array(vec![])).unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn cose_encrypt_round_trips_and_is_tagged_96() {

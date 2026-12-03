@@ -54,6 +54,7 @@ pub use agent::{
     MAX_REPLY_BODY_BYTES, NO_ENDPOINT, PROBLEM_REPORT,
 };
 pub use connections::{Connection, ConnectionBook, ConnectionRole, ConnectionState};
+pub use didcomm_core::plaintext::Binaries;
 pub use features::{Features, Protocol};
 pub use identity::{Identity, IdentityError};
 pub use mediation::{Mediation, Pickup, V1Mediation};

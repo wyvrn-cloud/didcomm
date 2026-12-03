@@ -18,6 +18,28 @@
 //! are; the field name only says how they're represented. `data.binary` in a JSON view
 //! (a caller building one by hand) is accepted and treated the same way. Any other CBOR
 //! byte string decodes to its unpadded base64url text.
+//!
+//! # Bytes beside the message
+//!
+//! That keeps one shape for every caller, at the price of base64 in memory on a wire
+//! that has none: a CBOR plaintext's `data.binary` is turned into text on decoding,
+//! and text back into bytes on encoding. A caller moving large attachments (a file
+//! chunk per message, say) can keep them out of the JSON view instead, in
+//! [`Binaries`] (attachment `id` -> bytes) carried alongside it:
+//!
+//! - [`encode_with_binaries`]: an attachment whose `id` is in `Binaries` gets those
+//!   bytes, as raw `data.binary` on CBOR, as `data.base64` on JSON (the one place
+//!   base64 is made, since plain DIDComm v2 has no other way to carry them).
+//! - [`decode_keeping_binaries`]: a CBOR plaintext's top-level attachments' raw
+//!   `data.binary` go into `Binaries` and are left out of the JSON view; a JSON one's
+//!   `data.base64` stays where it is.
+//! - [`Binaries::attachment_bytes`]: an attachment's bytes from either place.
+//!
+//! [`encode`] and [`decode`] are unchanged: callers that don't ask never see
+//! `Binaries`.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use ciborium::value::Integer;
 use ciborium::Value as CborValue;
@@ -40,11 +62,122 @@ pub enum PlaintextError {
     AttachmentBinary,
     #[error("unrecognized message encoding (first byte {0:#04x})")]
     UnknownEncoding(u8),
+    /// [`encode_with_binaries`] was given bytes for an attachment `id` the message's
+    /// `attachments` don't have: they'd be dropped.
+    #[error("no attachment with id {0:?} for its binary data")]
+    UnmatchedBinary(String),
+}
+
+/// Attachment bytes kept beside a message's JSON view instead of inside it, by
+/// attachment `id` (see the [module docs](self#bytes-beside-the-message)). The bytes
+/// are owned: encoding moves them into the plaintext, decoding moves them out of it,
+/// so neither copies them more than writing or reading the CBOR does.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Binaries(BTreeMap<String, Vec<u8>>);
+
+impl Binaries {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the bytes for the attachment `id`, returning any it had.
+    pub fn insert(&mut self, id: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Option<Vec<u8>> {
+        self.0.insert(id.into(), bytes.into())
+    }
+
+    /// Builder-style [`insert`](Self::insert).
+    pub fn with(mut self, id: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.insert(id, bytes);
+        self
+    }
+
+    pub fn get(&self, id: &str) -> Option<&[u8]> {
+        self.0.get(id).map(Vec::as_slice)
+    }
+
+    /// Take the bytes for the attachment `id` out, without copying them.
+    pub fn remove(&mut self, id: &str) -> Option<Vec<u8>> {
+        self.0.remove(id)
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every attachment id and its bytes, in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0.iter().map(|(id, b)| (id.as_str(), b.as_slice()))
+    }
+
+    /// An attachment's payload bytes: those kept here under its `id`, else what
+    /// [`attachment_bytes`] reads from the attachment itself (`data.base64`, ...).
+    /// Borrowed when they're here, decoded when they're not.
+    pub fn attachment_bytes<'a>(&'a self, attachment: &Value) -> Option<Cow<'a, [u8]>> {
+        attachment["id"]
+            .as_str()
+            .and_then(|id| self.get(id))
+            .map(Cow::Borrowed)
+            .or_else(|| attachment_bytes(attachment).map(Cow::Owned))
+    }
+
+    /// [`attachment_bytes`](Self::attachment_bytes), taking the bytes out of here
+    /// rather than borrowing them (no copy when they're here).
+    pub fn take_attachment_bytes(&mut self, attachment: &Value) -> Option<Vec<u8>> {
+        attachment["id"]
+            .as_str()
+            .and_then(|id| self.remove(id))
+            .or_else(|| attachment_bytes(attachment))
+    }
+}
+
+/// Ids and lengths only: the bytes may be megabytes.
+impl std::fmt::Debug for Binaries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(id, b)| (id, b.len())))
+            .finish()
+    }
+}
+
+impl FromIterator<(String, Vec<u8>)> for Binaries {
+    fn from_iter<I: IntoIterator<Item = (String, Vec<u8>)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl IntoIterator for Binaries {
+    type Item = (String, Vec<u8>);
+    type IntoIter = std::collections::btree_map::IntoIter<String, Vec<u8>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
 }
 
 /// Serialize a message in the given plaintext `encoding`. A top-level `typ` naming a
 /// DIDComm plaintext media type is rewritten to match the encoding actually used.
 pub fn encode(message: &Value, encoding: Encoding) -> Result<Vec<u8>, PlaintextError> {
+    encode_with_binaries(message, Binaries::new(), encoding)
+}
+
+/// [`encode`], with the payload of each top-level attachment whose `id` is in
+/// `binaries` taken from there (whatever bytes its `data` holds itself are replaced):
+/// raw `data.binary` for CBOR, moved in without a copy or any base64, and
+/// `data.base64` for JSON. An attachment with no `data` gets one. Bytes for an `id`
+/// no attachment has are an error ([`PlaintextError::UnmatchedBinary`]).
+pub fn encode_with_binaries(
+    message: &Value,
+    mut binaries: Binaries,
+    encoding: Encoding,
+) -> Result<Vec<u8>, PlaintextError> {
     let mut message = message.clone();
     if let Some(Value::String(typ)) = message.get_mut("typ") {
         if typ == PLAIN_JSON_TYP || typ == PLAIN_CBOR_TYP {
@@ -57,11 +190,17 @@ pub fn encode(message: &Value, encoding: Encoding) -> Result<Vec<u8>, PlaintextE
     }
     match encoding {
         Encoding::Json => {
+            inline_binaries(&mut message, &mut binaries);
+            unmatched(binaries)?;
             binary_attachments_to_base64(&mut message);
             Ok(serde_json::to_vec(&message)?)
         }
         Encoding::Cbor => {
-            let value = json_to_cbor(&message)?;
+            let value = match &message {
+                Value::Object(map) => object_to_cbor(map, Some(&mut binaries))?,
+                other => json_to_cbor(other)?,
+            };
+            unmatched(binaries)?;
             let mut out = Vec::new();
             ciborium::into_writer(&value, &mut out)
                 .map_err(|e| PlaintextError::Cbor(e.to_string()))?;
@@ -73,6 +212,28 @@ pub fn encode(message: &Value, encoding: Encoding) -> Result<Vec<u8>, PlaintextE
 /// Parse a plaintext message of either encoding into its JSON view, also reporting
 /// which encoding it was.
 pub fn decode(bytes: &[u8]) -> Result<(Value, Encoding), PlaintextError> {
+    decode_inner(bytes, None)
+}
+
+/// [`decode`], keeping a CBOR plaintext's attachment bytes out of the JSON view: each
+/// top-level attachment's raw `data.binary` is moved into the returned [`Binaries`]
+/// under the attachment's `id`, and its `data` keeps only its other fields (no
+/// `base64` is made). An attachment with no `id`, or one repeating an earlier id,
+/// gets `data.base64` as [`decode`] gives it. A JSON plaintext decodes as [`decode`]
+/// decodes it, `data.base64` and all, with no `Binaries`: read an attachment's bytes
+/// with [`Binaries::attachment_bytes`] and either comes out the same.
+pub fn decode_keeping_binaries(
+    bytes: &[u8],
+) -> Result<(Value, Encoding, Binaries), PlaintextError> {
+    let mut binaries = Binaries::new();
+    let (value, encoding) = decode_inner(bytes, Some(&mut binaries))?;
+    Ok((value, encoding, binaries))
+}
+
+fn decode_inner(
+    bytes: &[u8],
+    binaries: Option<&mut Binaries>,
+) -> Result<(Value, Encoding), PlaintextError> {
     match Encoding::detect(bytes)
         .map_err(|_| PlaintextError::UnknownEncoding(bytes.first().copied().unwrap_or(0)))?
     {
@@ -80,7 +241,11 @@ pub fn decode(bytes: &[u8]) -> Result<(Value, Encoding), PlaintextError> {
         Encoding::Cbor => {
             let value: CborValue =
                 ciborium::from_reader(bytes).map_err(|e| PlaintextError::Cbor(e.to_string()))?;
-            Ok((cbor_to_json(&value, false)?, Encoding::Cbor))
+            let value = match (value, binaries) {
+                (CborValue::Map(entries), Some(binaries)) => message_from_cbor(entries, binaries)?,
+                (value, _) => cbor_to_json(value, false)?,
+            };
+            Ok((value, Encoding::Cbor))
         }
     }
 }
@@ -146,14 +311,56 @@ fn binary_attachments_to_base64(message: &mut Value) {
     }
 }
 
+/// For a JSON plaintext: each top-level attachment whose `id` is in `binaries` gets
+/// those bytes as `data.base64` (the one place [`encode_with_binaries`] writes base64).
+fn inline_binaries(message: &mut Value, binaries: &mut Binaries) {
+    if binaries.is_empty() {
+        return;
+    }
+    let Some(Value::Array(attachments)) = message.get_mut("attachments") else {
+        return;
+    };
+    for attachment in attachments {
+        let Some(bytes) = attachment["id"].as_str().and_then(|id| binaries.remove(id)) else {
+            continue;
+        };
+        let Value::Object(fields) = attachment else {
+            continue;
+        };
+        let data = fields
+            .entry("data")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !data.is_object() {
+            *data = Value::Object(Map::new());
+        }
+        let data = data.as_object_mut().expect("made an object above");
+        data.remove("binary");
+        data.insert("base64".into(), Value::String(multibase::encode(bytes)));
+    }
+}
+
+/// Bytes [`encode_with_binaries`] found no attachment for.
+fn unmatched(binaries: Binaries) -> Result<(), PlaintextError> {
+    match binaries.into_iter().next() {
+        Some((id, _)) => Err(PlaintextError::UnmatchedBinary(id)),
+        None => Ok(()),
+    }
+}
+
 /// An attachment's `data` object for a CBOR plaintext: its bytes (`base64`, or
 /// `binary` from a hand-built view) become a raw `binary` byte string. A `base64`
 /// value that isn't base64 at all stays as it was, as text, rather than failing the
-/// whole message.
-fn attachment_data_to_cbor(data: &Map<String, Value>) -> Result<CborValue, PlaintextError> {
-    let bytes = match data.get("binary").or_else(|| data.get("base64")) {
-        Some(Value::String(b64)) => decode_lenient_base64(b64),
-        Some(_) if data.contains_key("binary") => return Err(PlaintextError::AttachmentBinary),
+/// whole message. `given` bytes (from [`Binaries`]) replace whatever the view holds.
+fn attachment_data_to_cbor(
+    data: &Map<String, Value>,
+    given: Option<Vec<u8>>,
+) -> Result<CborValue, PlaintextError> {
+    let bytes = match (given, data.get("binary").or_else(|| data.get("base64"))) {
+        (Some(given), _) => Some(given),
+        (None, Some(Value::String(b64))) => decode_lenient_base64(b64),
+        (None, Some(_)) if data.contains_key("binary") => {
+            return Err(PlaintextError::AttachmentBinary)
+        }
         _ => None,
     };
     let mut entries = Vec::with_capacity(data.len());
@@ -186,23 +393,35 @@ fn json_to_cbor(value: &Value) -> Result<CborValue, PlaintextError> {
         Value::Array(items) => {
             CborValue::Array(items.iter().map(json_to_cbor).collect::<Result<_, _>>()?)
         }
-        Value::Object(map) => CborValue::Map(
-            map.iter()
-                .map(|(k, v)| {
-                    let v = if k == "attachments" {
-                        attachments_to_cbor(v)?
-                    } else {
-                        json_to_cbor(v)?
-                    };
-                    Ok((CborValue::Text(k.clone()), v))
-                })
-                .collect::<Result<_, PlaintextError>>()?,
-        ),
+        Value::Object(map) => object_to_cbor(map, None)?,
     })
 }
 
+/// A JSON object as a CBOR map. `binaries` is given only for the message itself: its
+/// `attachments` are the ones [`Binaries`] ids name.
+fn object_to_cbor(
+    map: &Map<String, Value>,
+    mut binaries: Option<&mut Binaries>,
+) -> Result<CborValue, PlaintextError> {
+    Ok(CborValue::Map(
+        map.iter()
+            .map(|(k, v)| {
+                let v = if k == "attachments" {
+                    attachments_to_cbor(v, binaries.as_deref_mut())?
+                } else {
+                    json_to_cbor(v)?
+                };
+                Ok((CborValue::Text(k.clone()), v))
+            })
+            .collect::<Result<_, PlaintextError>>()?,
+    ))
+}
+
 /// `attachments` is the one place attachment `data` is special-cased.
-fn attachments_to_cbor(value: &Value) -> Result<CborValue, PlaintextError> {
+fn attachments_to_cbor(
+    value: &Value,
+    mut binaries: Option<&mut Binaries>,
+) -> Result<CborValue, PlaintextError> {
     let Value::Array(items) = value else {
         return json_to_cbor(value);
     };
@@ -210,18 +429,36 @@ fn attachments_to_cbor(value: &Value) -> Result<CborValue, PlaintextError> {
         items
             .iter()
             .map(|attachment| match attachment {
-                Value::Object(fields) => Ok(CborValue::Map(
-                    fields
+                Value::Object(fields) => {
+                    let mut given = binaries.as_deref_mut().and_then(|binaries| {
+                        fields
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| binaries.remove(id))
+                    });
+                    let mut entries = fields
                         .iter()
                         .map(|(k, v)| {
                             let v = match (k.as_str(), v) {
-                                ("data", Value::Object(data)) => attachment_data_to_cbor(data)?,
+                                ("data", Value::Object(data)) => {
+                                    attachment_data_to_cbor(data, given.take())?
+                                }
+                                ("data", _) if given.is_some() => {
+                                    attachment_data_to_cbor(&Map::new(), given.take())?
+                                }
                                 _ => json_to_cbor(v)?,
                             };
                             Ok((CborValue::Text(k.clone()), v))
                         })
-                        .collect::<Result<_, PlaintextError>>()?,
-                )),
+                        .collect::<Result<Vec<_>, PlaintextError>>()?;
+                    if let Some(given) = given {
+                        entries.push((
+                            CborValue::Text("data".into()),
+                            attachment_data_to_cbor(&Map::new(), Some(given))?,
+                        ));
+                    }
+                    Ok(CborValue::Map(entries))
+                }
                 other => json_to_cbor(other),
             })
             .collect::<Result<_, _>>()?,
@@ -230,12 +467,13 @@ fn attachments_to_cbor(value: &Value) -> Result<CborValue, PlaintextError> {
 
 /// `in_attachments` is true for the items of an `attachments` array, whose
 /// `data.binary` comes back as `data.base64` (the inverse of [`attachments_to_cbor`]).
-fn cbor_to_json(value: &CborValue, in_attachments: bool) -> Result<Value, PlaintextError> {
+/// Takes the value apart rather than copying out of it.
+fn cbor_to_json(value: CborValue, in_attachments: bool) -> Result<Value, PlaintextError> {
     Ok(match value {
         CborValue::Null => Value::Null,
-        CborValue::Bool(b) => Value::Bool(*b),
+        CborValue::Bool(b) => Value::Bool(b),
         CborValue::Integer(i) => {
-            let i = i128::from(*i);
+            let i = i128::from(i);
             if let Ok(u) = u64::try_from(i) {
                 Value::Number(u.into())
             } else if let Ok(s) = i64::try_from(i) {
@@ -244,50 +482,138 @@ fn cbor_to_json(value: &CborValue, in_attachments: bool) -> Result<Value, Plaint
                 return Err(PlaintextError::Cbor("integer out of range".into()));
             }
         }
-        CborValue::Float(f) => Number::from_f64(*f)
+        CborValue::Float(f) => Number::from_f64(f)
             .map(Value::Number)
             .unwrap_or(Value::Null),
-        CborValue::Text(s) => Value::String(s.clone()),
+        CborValue::Text(s) => Value::String(s),
         CborValue::Bytes(b) => Value::String(multibase::encode(b)),
         CborValue::Array(items) => Value::Array(
             items
-                .iter()
+                .into_iter()
                 .map(|v| cbor_to_json(v, false))
                 .collect::<Result<_, _>>()?,
         ),
         CborValue::Map(entries) => {
             let mut map = Map::new();
             for (k, v) in entries {
-                let CborValue::Text(k) = k else {
-                    return Err(PlaintextError::Cbor(
-                        "plaintext map keys must be text".into(),
-                    ));
-                };
+                let k = text_key(k)?;
                 let v = match (k.as_str(), v) {
                     ("attachments", CborValue::Array(items)) => Value::Array(
                         items
-                            .iter()
+                            .into_iter()
                             .map(|a| cbor_to_json(a, true))
                             .collect::<Result<_, _>>()?,
                     ),
-                    ("data", _) if in_attachments => {
+                    ("data", v) if in_attachments => {
                         let mut data = cbor_to_json(v, false)?;
                         if let Value::Object(fields) = &mut data {
-                            if let Some(binary) = fields.remove("binary") {
-                                fields.entry("base64").or_insert(binary);
-                            }
+                            binary_to_base64(fields);
                         }
                         data
                     }
-                    _ => cbor_to_json(v, false)?,
+                    (_, v) => cbor_to_json(v, false)?,
                 };
-                map.insert(k.clone(), v);
+                map.insert(k, v);
             }
             Value::Object(map)
         }
-        CborValue::Tag(_, inner) => cbor_to_json(inner, in_attachments)?,
+        CborValue::Tag(_, inner) => cbor_to_json(*inner, in_attachments)?,
         _ => return Err(PlaintextError::Cbor("unsupported CBOR value".into())),
     })
+}
+
+/// A whole CBOR plaintext for [`decode_keeping_binaries`]: as [`cbor_to_json`] gives
+/// it, but with its top-level attachments' raw bytes moved into `binaries`.
+fn message_from_cbor(
+    entries: Vec<(CborValue, CborValue)>,
+    binaries: &mut Binaries,
+) -> Result<Value, PlaintextError> {
+    let mut map = Map::new();
+    for (k, v) in entries {
+        let k = text_key(k)?;
+        let v = match (k.as_str(), v) {
+            ("attachments", CborValue::Array(items)) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|a| attachment_from_cbor(a, binaries))
+                    .collect::<Result<_, _>>()?,
+            ),
+            (_, v) => cbor_to_json(v, false)?,
+        };
+        map.insert(k, v);
+    }
+    Ok(Value::Object(map))
+}
+
+/// One attachment, its `data.binary` byte string moved into `binaries` under its `id`
+/// -- or, with no usable id, left in `data.base64` as [`cbor_to_json`] leaves it.
+fn attachment_from_cbor(
+    attachment: CborValue,
+    binaries: &mut Binaries,
+) -> Result<Value, PlaintextError> {
+    let CborValue::Map(entries) = attachment else {
+        return cbor_to_json(attachment, true);
+    };
+    let mut map = Map::new();
+    let mut raw = None;
+    for (k, v) in entries {
+        let k = text_key(k)?;
+        let v = match (k.as_str(), v) {
+            ("data", CborValue::Map(data_entries)) => {
+                let mut data = Map::new();
+                for (dk, dv) in data_entries {
+                    let dk = text_key(dk)?;
+                    match (dk.as_str(), dv) {
+                        ("binary", CborValue::Bytes(bytes)) => raw = Some(bytes),
+                        (_, dv) => {
+                            data.insert(dk, cbor_to_json(dv, false)?);
+                        }
+                    }
+                }
+                binary_to_base64(&mut data);
+                Value::Object(data)
+            }
+            ("data", v) => {
+                let mut data = cbor_to_json(v, false)?;
+                if let Value::Object(fields) = &mut data {
+                    binary_to_base64(fields);
+                }
+                data
+            }
+            (_, v) => cbor_to_json(v, false)?,
+        };
+        map.insert(k, v);
+    }
+    if let Some(raw) = raw {
+        match map.get("id").and_then(Value::as_str) {
+            Some(id) if !binaries.contains(id) => {
+                binaries.insert(id, raw);
+            }
+            _ => {
+                if let Some(Value::Object(data)) = map.get_mut("data") {
+                    data.entry("base64")
+                        .or_insert_with(|| Value::String(multibase::encode(raw)));
+                }
+            }
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+/// A view's `data.binary` is spelled `data.base64` (see the module docs).
+fn binary_to_base64(data: &mut Map<String, Value>) {
+    if let Some(binary) = data.remove("binary") {
+        data.entry("base64").or_insert(binary);
+    }
+}
+
+fn text_key(key: CborValue) -> Result<String, PlaintextError> {
+    match key {
+        CborValue::Text(k) => Ok(k),
+        _ => Err(PlaintextError::Cbor(
+            "plaintext map keys must be text".into(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +753,134 @@ mod tests {
             json_view["attachments"][2]["data"],
             json!({"base64": multibase::encode(png)})
         );
+    }
+
+    fn piece_message() -> Value {
+        json!({
+            "type": "https://example.org/test-pieces/1.0/piece",
+            "id": "1",
+            "body": {"index": 0},
+            "attachments": [
+                {"id": "piece", "media_type": "application/octet-stream", "data": {"hash": "zQm"}},
+                {"id": "nodata"},
+                {"id": "doc", "data": {"json": {"a": 1}}},
+            ],
+        })
+    }
+
+    /// Bytes from `Binaries` go raw into a CBOR plaintext (replacing whatever the view
+    /// held), come back out beside the message with no base64 in it, and the old
+    /// `decode` still gives `data.base64`.
+    #[test]
+    fn binaries_go_raw_in_cbor_and_come_back_beside_the_message() {
+        let piece: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let binaries = Binaries::new()
+            .with("piece", piece.clone())
+            .with("nodata", vec![1, 2, 3]);
+        let bytes = encode_with_binaries(&piece_message(), binaries, Encoding::Cbor).unwrap();
+        let data = cbor_attachment_data(&bytes, 0);
+        assert!(data.contains(&(
+            CborValue::Text("binary".into()),
+            CborValue::Bytes(piece.clone())
+        )));
+        assert!(data.contains(&(
+            CborValue::Text("hash".into()),
+            CborValue::Text("zQm".into())
+        )));
+        assert_eq!(
+            cbor_attachment_data(&bytes, 1),
+            vec![(
+                CborValue::Text("binary".into()),
+                CborValue::Bytes(vec![1, 2, 3])
+            )]
+        );
+
+        let (view, encoding, binaries) = decode_keeping_binaries(&bytes).unwrap();
+        assert_eq!(encoding, Encoding::Cbor);
+        assert_eq!(binaries.get("piece"), Some(piece.as_slice()));
+        assert_eq!(binaries.get("nodata"), Some([1u8, 2, 3].as_slice()));
+        assert_eq!(binaries.len(), 2);
+        assert_eq!(view["attachments"][0]["data"], json!({"hash": "zQm"}));
+        assert_eq!(view["attachments"][1]["data"], json!({}));
+        assert_eq!(view["attachments"][2]["data"], json!({"json": {"a": 1}}));
+        assert_eq!(
+            binaries.attachment_bytes(&view["attachments"][0]).unwrap(),
+            piece.as_slice()
+        );
+        assert_eq!(
+            binaries.attachment_bytes(&view["attachments"][2]).unwrap(),
+            br#"{"a":1}"#.as_slice()
+        );
+
+        let (old, _) = decode(&bytes).unwrap();
+        assert_eq!(
+            old["attachments"][0]["data"],
+            json!({"hash": "zQm", "base64": multibase::encode(&piece)})
+        );
+        assert!(Binaries::new()
+            .attachment_bytes(&old["attachments"][0])
+            .is_some_and(|b| b == piece.as_slice()));
+    }
+
+    /// Plain DIDComm v2 has nowhere else for the bytes: they're written as
+    /// `data.base64`, and decoding keeps them there.
+    #[test]
+    fn binaries_become_data_base64_in_json() {
+        let binaries = Binaries::new().with("piece", vec![0xfb, 0xff, 0x00]);
+        let bytes = encode_with_binaries(&piece_message(), binaries, Encoding::Json).unwrap();
+        let (view, encoding, binaries) = decode_keeping_binaries(&bytes).unwrap();
+        assert_eq!(encoding, Encoding::Json);
+        assert!(binaries.is_empty());
+        assert_eq!(
+            view["attachments"][0]["data"],
+            json!({"hash": "zQm", "base64": multibase::encode([0xfb, 0xff, 0x00])})
+        );
+        assert_eq!(
+            binaries.attachment_bytes(&view["attachments"][0]).unwrap(),
+            [0xfb, 0xff, 0x00].as_slice()
+        );
+    }
+
+    #[test]
+    fn binaries_for_no_attachment_are_an_error() {
+        for encoding in [Encoding::Json, Encoding::Cbor] {
+            let binaries = Binaries::new().with("missing", vec![1]);
+            assert!(matches!(
+                encode_with_binaries(&piece_message(), binaries, encoding),
+                Err(PlaintextError::UnmatchedBinary(id)) if id == "missing"
+            ));
+        }
+    }
+
+    /// Bytes with no id to keep them under -- or one already taken -- stay in the
+    /// view as `data.base64`; nested attachments are not the message's.
+    #[test]
+    fn bytes_with_no_usable_id_stay_in_the_view() {
+        let message = json!({
+            "id": "1", "type": "t",
+            "body": {"attachments": [{"id": "x", "data": {"base64": multibase::encode([7])}}]},
+            "attachments": [
+                {"data": {"base64": multibase::encode([1])}},
+                {"id": "a", "data": {"base64": multibase::encode([2])}},
+                {"id": "a", "data": {"base64": multibase::encode([3])}},
+            ],
+        });
+        let bytes = encode(&message, Encoding::Cbor).unwrap();
+        let (view, _, binaries) = decode_keeping_binaries(&bytes).unwrap();
+        assert_eq!(
+            binaries.iter().collect::<Vec<_>>(),
+            vec![("a", [2u8].as_slice())]
+        );
+        assert_eq!(
+            view["attachments"][0]["data"]["base64"],
+            multibase::encode([1])
+        );
+        assert_eq!(view["attachments"][1]["data"], json!({}));
+        assert_eq!(
+            view["attachments"][2]["data"]["base64"],
+            multibase::encode([3])
+        );
+        assert_eq!(view["body"], message["body"]);
     }
 
     /// Text that isn't base64 can't become bytes; it stays as text rather than failing.

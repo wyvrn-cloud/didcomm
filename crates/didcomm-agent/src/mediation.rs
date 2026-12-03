@@ -99,7 +99,7 @@ impl Agent {
             })?
             .to_string();
 
-        let did = self.identity().did(&routing_did)?;
+        let did = self.did_at(&routing_did)?;
         self.messaging().secrets.add_secret(AskarSecretKey::new(
             format!("{did}#key-2"),
             self.identity().key_agreement_key().clone(),

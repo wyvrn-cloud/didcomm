@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::crypto::{CryptoService, SecretKey as _, SecretsManager};
 use crate::packaging::{PackagingError, PackagingService};
+use crate::plaintext::Binaries;
 use crate::resolver::DIDResolver;
 use crate::routing::{RoutingError, RoutingService};
 
@@ -216,6 +217,12 @@ pub struct UnpackResult {
     /// for the caller to answer with an `e.p.msg` problem-report (DIDComm v2.1,
     /// Problem Reports). Never also `expired`.
     pub expires_time_invalid: bool,
+    /// Attachment bytes kept out of `unpacked`: what
+    /// [`unpack_keeping_binaries`](DIDCommMessaging::unpack_keeping_binaries) (or
+    /// [`unpack_verified_keeping_binaries`](DIDCommMessaging::unpack_verified_keeping_binaries))
+    /// moved out of a CBOR plaintext (see [`crate::plaintext::decode_keeping_binaries`]).
+    /// Always empty from `unpack` and `unpack_verified`, and for a JSON plaintext.
+    pub binaries: Binaries,
 }
 
 impl UnpackResult {
@@ -435,8 +442,46 @@ where
         encoding: crate::crypto::Encoding,
         privacy: SenderPrivacy,
     ) -> Result<PackResult, MessagingError> {
+        self.pack_binaries_as(message, Binaries::new(), to, frm, encoding, privacy)
+            .await
+    }
+
+    /// [`pack`](Self::pack), with attachment bytes held beside `message` rather than
+    /// in it: each top-level attachment whose `id` is in `binaries` carries those
+    /// bytes, as raw `data.binary` if `to` takes the `didcomm/v2+cbor` profile (no
+    /// base64 made at all), as `data.base64` if it takes only plain DIDComm v2. See
+    /// [`crate::plaintext::encode_with_binaries`].
+    pub async fn pack_with_binaries(
+        &self,
+        message: &serde_json::Value,
+        binaries: Binaries,
+        to: &str,
+        frm: Option<&str>,
+    ) -> Result<PackResult, MessagingError> {
+        let encoding = self.negotiate_encoding(to).await;
+        self.pack_binaries_as(
+            message,
+            binaries,
+            to,
+            frm,
+            encoding,
+            SenderPrivacy::Standard,
+        )
+        .await
+    }
+
+    async fn pack_binaries_as(
+        &self,
+        message: &serde_json::Value,
+        binaries: Binaries,
+        to: &str,
+        frm: Option<&str>,
+        encoding: crate::crypto::Encoding,
+        privacy: SenderPrivacy,
+    ) -> Result<PackResult, MessagingError> {
         let message = self.complete_headers(message, to, frm)?;
-        let message_bytes = crate::plaintext::encode(message.as_ref(), encoding)?;
+        let message_bytes =
+            crate::plaintext::encode_with_binaries(message.as_ref(), binaries, encoding)?;
         self.encrypt_and_route(&message_bytes, to, frm, encoding, privacy)
             .await
     }
@@ -537,9 +582,24 @@ where
         to: &str,
         frm: Option<&str>,
     ) -> Result<PackResult, MessagingError> {
+        self.pack_direct_with_binaries(message, Binaries::new(), to, frm)
+            .await
+    }
+
+    /// [`pack_direct`](Self::pack_direct), with attachment bytes held beside `message`
+    /// as [`pack_with_binaries`](Self::pack_with_binaries) takes them: for a reply on
+    /// the connection carrying a large attachment.
+    pub async fn pack_direct_with_binaries(
+        &self,
+        message: &serde_json::Value,
+        binaries: Binaries,
+        to: &str,
+        frm: Option<&str>,
+    ) -> Result<PackResult, MessagingError> {
         let encoding = self.negotiate_encoding(to).await;
         let message = self.complete_headers(message, to, frm)?;
-        let message_bytes = crate::plaintext::encode(message.as_ref(), encoding)?;
+        let message_bytes =
+            crate::plaintext::encode_with_binaries(message.as_ref(), binaries, encoding)?;
         let encoded = self
             .packaging
             .pack(
@@ -577,11 +637,31 @@ where
     /// authcrypt, and anoncrypt(authcrypt(plaintext)) (`sender_protected`). Any other
     /// nesting is refused (see [`PackagingService::unpack`]).
     pub async fn unpack(&self, encoded_message: &[u8]) -> Result<UnpackResult, MessagingError> {
+        self.unpack_inner(encoded_message, false).await
+    }
+
+    /// [`unpack`](Self::unpack), keeping a CBOR plaintext's attachment bytes out of the
+    /// JSON view: they come back in [`UnpackResult::binaries`], by attachment `id`, and
+    /// no base64 is made for them (see [`crate::plaintext::decode_keeping_binaries`]).
+    /// A JSON plaintext's attachments keep their `data.base64`;
+    /// [`Binaries::attachment_bytes`] reads either.
+    pub async fn unpack_keeping_binaries(
+        &self,
+        encoded_message: &[u8],
+    ) -> Result<UnpackResult, MessagingError> {
+        self.unpack_inner(encoded_message, true).await
+    }
+
+    async fn unpack_inner(
+        &self,
+        encoded_message: &[u8],
+        keep_binaries: bool,
+    ) -> Result<UnpackResult, MessagingError> {
         if crate::signed::is_signed(encoded_message) {
             return Err(MessagingError::SignedNeedsVerification);
         }
         if !crate::envelope::is_encrypted(encoded_message) {
-            return plaintext_result(encoded_message);
+            return plaintext_result(encoded_message, keep_binaries);
         }
         let (unpacked, metadata) = self
             .packaging
@@ -595,7 +675,8 @@ where
         if crate::signed::is_signed(&unpacked) {
             return Err(MessagingError::SignedNeedsVerification);
         }
-        let (message, plaintext_encoding) = crate::plaintext::decode(&unpacked)?;
+        let (message, plaintext_encoding, binaries) = decode_plaintext(&unpacked, keep_binaries)?;
+        drop(unpacked);
         let (expired, expires_time_invalid) = expiry(&message);
         if let Some(sender_kid) = &metadata.sender_kid {
             check_from(&message, sender_kid, "sender")?;
@@ -614,6 +695,7 @@ where
             plaintext_encoding,
             expired,
             expires_time_invalid,
+            binaries,
         })
     }
 }
@@ -687,10 +769,28 @@ where
         &self,
         encoded_message: &[u8],
     ) -> Result<UnpackResult, MessagingError> {
+        self.unpack_verified_inner(encoded_message, false).await
+    }
+
+    /// [`unpack_verified`](Self::unpack_verified), keeping a CBOR plaintext's
+    /// attachment bytes out of the JSON view as
+    /// [`unpack_keeping_binaries`](Self::unpack_keeping_binaries) does.
+    pub async fn unpack_verified_keeping_binaries(
+        &self,
+        encoded_message: &[u8],
+    ) -> Result<UnpackResult, MessagingError> {
+        self.unpack_verified_inner(encoded_message, true).await
+    }
+
+    async fn unpack_verified_inner(
+        &self,
+        encoded_message: &[u8],
+        keep_binaries: bool,
+    ) -> Result<UnpackResult, MessagingError> {
         let (inner, encrypted) = if crate::signed::is_signed(encoded_message) {
             (encoded_message.to_vec(), None)
         } else if !crate::envelope::is_encrypted(encoded_message) {
-            return plaintext_result(encoded_message);
+            return plaintext_result(encoded_message, keep_binaries);
         } else {
             let (inner, metadata) = self
                 .packaging
@@ -724,7 +824,8 @@ where
         } else {
             (inner, None)
         };
-        let (message, plaintext_encoding) = crate::plaintext::decode(&plaintext)?;
+        let (message, plaintext_encoding, binaries) = decode_plaintext(&plaintext, keep_binaries)?;
+        drop(plaintext);
         let (expired, expires_time_invalid) = expiry(&message);
         if let Some(signer_kid) = &signer_kid {
             check_from(&message, signer_kid, "signer")?;
@@ -776,14 +877,18 @@ where
             plaintext_encoding,
             expired,
             expires_time_invalid,
+            binaries,
         })
     }
 }
 
 /// An unencrypted, unsigned message, as [`DIDCommMessaging::unpack`] returns it:
 /// nothing about who sent it is proved.
-fn plaintext_result(encoded_message: &[u8]) -> Result<UnpackResult, MessagingError> {
-    let (message, plaintext_encoding) = crate::plaintext::decode(encoded_message)?;
+fn plaintext_result(
+    encoded_message: &[u8],
+    keep_binaries: bool,
+) -> Result<UnpackResult, MessagingError> {
+    let (message, plaintext_encoding, binaries) = decode_plaintext(encoded_message, keep_binaries)?;
     let (expired, expires_time_invalid) = expiry(&message);
     Ok(UnpackResult {
         unpacked: serde_json::to_vec(&message)?,
@@ -796,7 +901,22 @@ fn plaintext_result(encoded_message: &[u8]) -> Result<UnpackResult, MessagingErr
         plaintext_encoding,
         expired,
         expires_time_invalid,
+        binaries,
     })
+}
+
+/// [`crate::plaintext::decode`], or with `keep_binaries`
+/// [`crate::plaintext::decode_keeping_binaries`].
+fn decode_plaintext(
+    plaintext: &[u8],
+    keep_binaries: bool,
+) -> Result<(Value, crate::crypto::Encoding, Binaries), MessagingError> {
+    if keep_binaries {
+        Ok(crate::plaintext::decode_keeping_binaries(plaintext)?)
+    } else {
+        let (message, encoding) = crate::plaintext::decode(plaintext)?;
+        Ok((message, encoding, Binaries::new()))
+    }
 }
 
 /// A plaintext `from`, when present, must be the DID owning `kid` (the authcrypt

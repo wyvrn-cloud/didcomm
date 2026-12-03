@@ -407,11 +407,25 @@ fn cose_encrypt_body<K: KeyAeadInPlace + KeyAeadMeta>(
 }
 
 fn cose_decrypt_body(cose: &CoseEncrypt, cek: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    cose_decrypt_in_place(cose, cek, cose.ciphertext.clone())
+}
+
+/// [`cose_decrypt_body`] for an envelope parsed just for this: its ciphertext is
+/// decrypted where it is rather than copied first (it may be megabytes).
+fn cose_decrypt_owned(mut cose: CoseEncrypt, cek: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let ciphertext = std::mem::take(&mut cose.ciphertext);
+    cose_decrypt_in_place(&cose, cek, ciphertext)
+}
+
+fn cose_decrypt_in_place(
+    cose: &CoseEncrypt,
+    cek: &[u8],
+    mut payload: Vec<u8>,
+) -> Result<Vec<u8>, CryptoError> {
     let iv = cose.iv().ok_or(CryptoError::MissingCoseHeader("IV"))?;
     let enc = cose
         .content_alg()
         .ok_or(CryptoError::UnsupportedEnc("missing alg".into()))?;
-    let mut payload = cose.ciphertext.clone();
     content_decrypt(enc.jwa_name(), cek, &mut payload, iv, &cose.enc_structure())?;
     Ok(payload)
 }
@@ -481,12 +495,21 @@ pub fn cose_ecdh_es_encrypt(
         ciphertext,
         recipients,
     }
-    .to_cbor()?)
+    .into_cbor()?)
 }
 
 /// Decrypt a `didcomm/v2+cbor` anoncrypt COSE_Encrypt -- the inverse of
 /// [`cose_ecdh_es_encrypt`].
 pub fn cose_ecdh_es_decrypt(
+    cose: &CoseEncrypt,
+    recipient_kid: &str,
+    recipient_key: &AgreementKey,
+) -> Result<Vec<u8>, CryptoError> {
+    cose_decrypt_body(cose, &cose_ecdh_es_cek(cose, recipient_kid, recipient_key)?)
+}
+
+/// The content-encryption key of a `didcomm/v2+cbor` anoncrypt COSE_Encrypt.
+fn cose_ecdh_es_cek(
     cose: &CoseEncrypt,
     recipient_kid: &str,
     recipient_key: &AgreementKey,
@@ -504,7 +527,7 @@ pub fn cose_ecdh_es_decrypt(
         &z,
         &cose::kdf_context(None, apv, &recipient.protected_bytes, None),
     );
-    cose_decrypt_body(cose, &unwrap_cek(&wrap_key, &recipient.encrypted_key)?)
+    unwrap_cek(&wrap_key, &recipient.encrypted_key)
 }
 
 /// Encrypt a message as a `didcomm/v2+cbor` authcrypt COSE_Encrypt:
@@ -561,12 +584,25 @@ pub fn cose_ecdh_1pu_encrypt(
         ciphertext,
         recipients,
     }
-    .to_cbor()?)
+    .into_cbor()?)
 }
 
 /// Decrypt a `didcomm/v2+cbor` authcrypt COSE_Encrypt -- the inverse of
 /// [`cose_ecdh_1pu_encrypt`]. `sender_key` is resolved by the caller from `skid`/`apu`.
 pub fn cose_ecdh_1pu_decrypt(
+    cose: &CoseEncrypt,
+    recipient_kid: &str,
+    recipient_key: &AgreementKey,
+    sender_key: &AgreementKey,
+) -> Result<Vec<u8>, CryptoError> {
+    cose_decrypt_body(
+        cose,
+        &cose_ecdh_1pu_cek(cose, recipient_kid, recipient_key, sender_key)?,
+    )
+}
+
+/// The content-encryption key of a `didcomm/v2+cbor` authcrypt COSE_Encrypt.
+fn cose_ecdh_1pu_cek(
     cose: &CoseEncrypt,
     recipient_kid: &str,
     recipient_key: &AgreementKey,
@@ -602,7 +638,7 @@ pub fn cose_ecdh_1pu_decrypt(
         &z,
         &cose::kdf_context(apu, apv, &recipient.protected_bytes, Some(tag)),
     );
-    cose_decrypt_body(cose, &unwrap_cek(&wrap_key, &recipient.encrypted_key)?)
+    unwrap_cek(&wrap_key, &recipient.encrypted_key)
 }
 
 // ---------------------------------------------------------------------------
@@ -742,7 +778,8 @@ impl didcomm_core::crypto::CryptoService for AskarCryptoService {
     ) -> Result<Vec<u8>, didcomm_core::crypto::CryptoServiceError> {
         match parse_envelope(enc_message).map_err(service_err)? {
             Parsed::Jwe(jwe) => ecdh_es_decrypt(&jwe, recip_key.kid(), &recip_key.key),
-            Parsed::Cose(cose) => cose_ecdh_es_decrypt(&cose, recip_key.kid(), &recip_key.key),
+            Parsed::Cose(cose) => cose_ecdh_es_cek(&cose, recip_key.kid(), &recip_key.key)
+                .and_then(|cek| cose_decrypt_owned(cose, &cek)),
         }
         .map_err(service_err)
     }
@@ -775,7 +812,8 @@ impl didcomm_core::crypto::CryptoService for AskarCryptoService {
                 ecdh_1pu_decrypt(&jwe, recip_key.kid(), &recip_key.key, &sender_key.key)
             }
             Parsed::Cose(cose) => {
-                cose_ecdh_1pu_decrypt(&cose, recip_key.kid(), &recip_key.key, &sender_key.key)
+                cose_ecdh_1pu_cek(&cose, recip_key.kid(), &recip_key.key, &sender_key.key)
+                    .and_then(|cek| cose_decrypt_owned(cose, &cek))
             }
         }
         .map_err(service_err)

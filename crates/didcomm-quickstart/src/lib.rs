@@ -104,6 +104,24 @@ pub fn did_for_keys(
     key_agreement_key: &X25519KeyPair,
     endpoint_uri: &str,
 ) -> Result<String, QuickstartError> {
+    did_for_keys_accepting(
+        verification_key,
+        key_agreement_key,
+        endpoint_uri,
+        didcomm_diddoc::DIDCOMM_V2_ACCEPT,
+    )
+}
+
+/// [`did_for_keys`], with `accept` as the `DIDCommMessaging` service's `accept` list
+/// rather than [`didcomm_diddoc::DIDCOMM_V2_ACCEPT`], in order of preference: e.g.
+/// `["didcomm/v2"]` for an agent that should only ever be sent plain DIDComm v2.
+/// Different `accept` lists make different DIDs for the same keys and endpoint.
+pub fn did_for_keys_accepting(
+    verification_key: &Ed25519KeyPair,
+    key_agreement_key: &X25519KeyPair,
+    endpoint_uri: &str,
+    accept: &[&str],
+) -> Result<String, QuickstartError> {
     let verification_material = multikey::encode(
         multicodec::ED25519_PUB,
         &verification_key.with_public_bytes(<[u8]>::to_vec),
@@ -122,7 +140,7 @@ pub fn did_for_keys(
             "type": "DIDCommMessaging",
             "serviceEndpoint": {
                 "uri": endpoint_uri,
-                "accept": didcomm_diddoc::DIDCOMM_V2_ACCEPT,
+                "accept": accept,
                 "routingKeys": [],
             },
         })],

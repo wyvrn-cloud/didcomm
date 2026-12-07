@@ -306,13 +306,41 @@ fn multikey_material(vm: &VerificationMethod) -> Result<Vec<u8>, CryptoServiceEr
             ))
         }
     };
+    // A public key is at most about a hundred bytes; base58 decoding is quadratic in
+    // the length, so a document naming a huge "key" would cost minutes of CPU on
+    // every message that uses it (security review 2026-12, LIB-1).
+    if multibase_value.len() > MAX_MULTIKEY_LEN {
+        return Err(CryptoServiceError::InvalidVerificationMethod(format!(
+            "key material of {} characters is longer than any key ({MAX_MULTIKEY_LEN})",
+            multibase_value.len()
+        )));
+    }
 
     multibase::decode_self_describing(&multibase_value)
         .map_err(|e| CryptoServiceError::InvalidVerificationMethod(e.to_string()))
 }
 
+/// The longest `publicKeyMultibase` / `publicKeyBase58` value taken: well past the
+/// longest key DIDComm uses (an uncompressed P-521 key, about 185 characters).
+pub const MAX_MULTIKEY_LEN: usize = 512;
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn key_material_longer_than_any_key_is_refused_without_decoding_it() {
+        let vm = didcomm_diddoc::VerificationMethod {
+            id: "did:web:evil.example#key-1".into(),
+            type_: "Multikey".into(),
+            controller: "did:web:evil.example".into(),
+            public_key_multibase: Some(format!("z{}", "2".repeat(1024 * 1024))),
+            public_key_base58: None,
+            public_key_jwk: None,
+        };
+        let started = std::time::Instant::now();
+        assert!(super::multikey_bytes_from_verification_method(&vm).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
     use super::Encoding;
 
     fn accept(list: &[&str]) -> Vec<String> {

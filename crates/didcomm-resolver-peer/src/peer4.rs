@@ -463,6 +463,9 @@ fn decode_doc(encoded_doc: &str) -> Result<Value, Peer4Error> {
 /// Decode a long-form `did:peer:4` into its (uncontextualized -- no `id` set yet)
 /// document, mirroring `did_peer_4.decode`.
 pub fn decode(did: &str) -> Result<Value, Peer4Error> {
+    if did.len() > crate::MAX_PEER_DID_LEN {
+        return Err(Peer4Error::InvalidDid(crate::too_long(did)));
+    }
     if !did.starts_with("did:peer:4") {
         return Err(Peer4Error::InvalidDid(did.to_string()));
     }
@@ -699,6 +702,22 @@ mod tests {
     // the actual did_peer_4 Python package's own encode()/resolve()/resolve_short() --
     // see /fixtures/did-peer-4.
     const FIXTURE: &str = include_str!("../../../fixtures/did-peer-4/fixture.json");
+
+    #[test]
+    fn a_did_longer_than_any_real_one_is_refused_before_it_is_decoded() {
+        // A megabyte of base58 with a correct hash: decoding it took over a minute.
+        let encoded = format!("z{}", "2".repeat(1024 * 1024));
+        let did = format!("did:peer:4{}:{encoded}", hash_encoded_doc(&encoded));
+        let started = std::time::Instant::now();
+        assert!(
+            matches!(decode(&did), Err(Peer4Error::InvalidDid(message)) if message.len() < 200)
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(matches!(
+            crate::peer2::resolve(&format!("did:peer:2.Ez{}", "2".repeat(64 * 1024))),
+            Err(crate::PeerError::InvalidDid(_))
+        ));
+    }
 
     #[test]
     fn a_credential_key_is_asserted_with_its_device_as_controller() {

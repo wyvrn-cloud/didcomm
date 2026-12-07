@@ -192,6 +192,14 @@ pub fn unpack_message(
         let sender_vk_bytes = crypto_box::crypto_box_seal_open(&recip_xkey, &enc_sender)?;
         let sender_vk_b58 = String::from_utf8(sender_vk_bytes.to_vec())
             .map_err(|e| V1Error::InvalidSenderVerkey(e.to_string()))?;
+        // An Ed25519 verkey is 32 bytes, 44 base58 characters; anything much longer
+        // would only cost quadratic decoding time (security review 2026-12, LIB-1).
+        if sender_vk_b58.len() > 64 {
+            return Err(V1Error::InvalidSenderVerkey(format!(
+                "{} characters, longer than any verkey",
+                sender_vk_b58.len()
+            )));
+        }
         let sender_verkey_bytes = multibase::decode_base58btc(&sender_vk_b58)
             .map_err(|e| V1Error::InvalidSenderVerkey(e.to_string()))?;
         let sender_ed_pub = Ed25519KeyPair::from_public_bytes(&sender_verkey_bytes)?;

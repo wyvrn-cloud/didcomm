@@ -41,6 +41,9 @@ pub fn is_did_peer_2(did: &str) -> bool {
 /// what `did_peer_2.resolve()`/`didcomm_messaging.resolver.peer.Peer2.resolve` return --
 /// a plain dict/JSON value, not yet a typed model).
 pub fn resolve(did: &str) -> Result<Value, PeerError> {
+    if did.len() > crate::MAX_PEER_DID_LEN {
+        return Err(PeerError::InvalidDid(crate::too_long(did)));
+    }
     let rest = did
         .strip_prefix("did:peer:2")
         .ok_or_else(|| PeerError::InvalidDid(did.to_string()))?;

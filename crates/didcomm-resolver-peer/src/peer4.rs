@@ -607,32 +607,107 @@ impl DIDResolver for Peer4 {
 /// method spec lets two parties who have both seen the long form use the short one
 /// from then on. Shared: clones see what any of them is told.
 ///
+/// Bounded (security review 2026-12, MED-2): at most [`MOST_SHORT_FORM_BYTES`] of
+/// DIDs by default, the least recently used let go first, so that long forms a
+/// stranger hands over (a mediator is handed one with every DID registered) can't
+/// grow it without end. One let go is as if never seen, as after a restart.
+///
 /// [`resolving_over`](Self::resolving_over) puts it in front of another resolver.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ShortForms {
-    long_forms: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
+    long_forms: std::sync::Arc<std::sync::Mutex<Remembered>>,
+}
+
+/// How many bytes of DIDs (short and long forms) a [`ShortForms`] keeps by default.
+pub const MOST_SHORT_FORM_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+struct Remembered {
+    /// Short form -> (long form, when last used).
+    entries: std::collections::HashMap<String, (String, u64)>,
+    uses: u64,
+    bytes: usize,
+    most_bytes: usize,
+}
+
+impl Default for ShortForms {
+    fn default() -> Self {
+        Self::with_capacity_bytes(MOST_SHORT_FORM_BYTES)
+    }
 }
 
 impl ShortForms {
+    /// One that keeps at most `most_bytes` of DIDs, short and long forms together.
+    pub fn with_capacity_bytes(most_bytes: usize) -> Self {
+        Self {
+            long_forms: std::sync::Arc::new(std::sync::Mutex::new(Remembered {
+                entries: std::collections::HashMap::new(),
+                uses: 0,
+                bytes: 0,
+                most_bytes,
+            })),
+        }
+    }
+
+    fn remembered(&self) -> std::sync::MutexGuard<'_, Remembered> {
+        self.long_forms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Remembers `long` (a long-form `did:peer:4`, checked against its own hash) and
-    /// gives back its short form.
+    /// gives back its short form. To make room, the least recently used go first;
+    /// one bigger than the whole is given its short form but not kept.
     pub fn remember(&self, long: &str) -> Result<String, Peer4Error> {
         decode(long)?;
         let short = long_to_short(long)?;
-        self.long_forms
-            .write()
-            .expect("short forms poisoned")
-            .insert(short.clone(), long.to_string());
+        let size = short.len() + long.len();
+        let mut remembered = self.remembered();
+        remembered.uses += 1;
+        let used = remembered.uses;
+        if let Some(entry) = remembered.entries.get_mut(&short) {
+            entry.1 = used;
+            return Ok(short);
+        }
+        if size > remembered.most_bytes {
+            return Ok(short);
+        }
+        while remembered.bytes + size > remembered.most_bytes {
+            let oldest = remembered
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(short, _)| short.clone());
+            let Some(oldest) = oldest else { break };
+            if let Some((long, _)) = remembered.entries.remove(&oldest) {
+                remembered.bytes -= oldest.len() + long.len();
+            }
+        }
+        remembered.bytes += size;
+        remembered
+            .entries
+            .insert(short.clone(), (long.to_string(), used));
         Ok(short)
     }
 
-    /// The long form remembered for `short`, if any.
+    /// The long form remembered for `short`, if any (and so used just now).
     pub fn long_form(&self, short: &str) -> Option<String> {
-        self.long_forms
-            .read()
-            .expect("short forms poisoned")
-            .get(short)
-            .cloned()
+        let mut remembered = self.remembered();
+        remembered.uses += 1;
+        let used = remembered.uses;
+        let entry = remembered.entries.get_mut(short)?;
+        entry.1 = used;
+        Some(entry.0.clone())
+    }
+
+    /// How many short forms are remembered.
+    pub fn len(&self) -> usize {
+        self.remembered().entries.len()
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// A resolver answering for the remembered short forms (with
@@ -1026,5 +1101,53 @@ mod tests {
             format!("{short_did}#key-2")
         );
         assert_eq!(short_form_kid("did:web:example.com#key-1"), None);
+    }
+
+    /// A DID of its own for each `n`.
+    fn long_form_numbered(n: usize) -> String {
+        generate(
+            &[(
+                KeyPurpose::Authentication,
+                "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+            )],
+            &[json!({
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": {"uri": format!("https://example.com/{n}"), "accept": ["didcomm/v2"]},
+            })],
+        )
+        .unwrap()
+    }
+
+    /// Security review 2026-12, MED-2: bounded, the least recently used let go
+    /// first, a lookup counting as a use.
+    #[test]
+    fn short_forms_are_bounded_and_let_the_least_recently_used_go() {
+        let dids: Vec<String> = (0..4).map(long_form_numbered).collect();
+        let size = |did: &str| did.len() + long_to_short(did).unwrap().len();
+        // Room for three of these (they are all about the same size).
+        let room = dids.iter().take(3).map(|d| size(d)).sum::<usize>() + 8;
+        let short_forms = ShortForms::with_capacity_bytes(room);
+        let shorts: Vec<String> = dids[..3]
+            .iter()
+            .map(|d| short_forms.remember(d).unwrap())
+            .collect();
+        assert_eq!(short_forms.len(), 3);
+        // 0 is used, so 1 is now the least recently used.
+        assert_eq!(
+            short_forms.long_form(&shorts[0]).as_deref(),
+            Some(dids[0].as_str())
+        );
+        short_forms.remember(&dids[3]).unwrap();
+        assert_eq!(short_forms.len(), 3);
+        assert_eq!(short_forms.long_form(&shorts[1]), None);
+        assert!(short_forms.long_form(&shorts[0]).is_some());
+        assert!(short_forms.long_form(&shorts[2]).is_some());
+        // Remembering one again takes no more room.
+        short_forms.remember(&dids[3]).unwrap();
+        assert_eq!(short_forms.len(), 3);
+        // One bigger than the whole: its short form, not kept.
+        let tiny = ShortForms::with_capacity_bytes(10);
+        assert_eq!(tiny.remember(&dids[0]).unwrap(), shorts[0]);
+        assert!(tiny.is_empty());
     }
 }

@@ -14,9 +14,13 @@
 //! server resolves the DIDs strangers name. So a host that is an IP address is
 //! refused (the did:web spec: the identifier "MUST NOT include IP addresses"),
 //! a non-public name (`localhost`, `*.local`, a single label, ...) too, and off
-//! wasm the client resolves names through didwebvh-rs's `guarded_dns_resolver`,
-//! which refuses a name with any loopback, private, link-local, CGNAT, ULA or
-//! multicast address and connects only to the addresses it checked. A redirect
+//! wasm the client resolves names itself and connects only to a name's public
+//! addresses: a loopback, private, link-local, CGNAT, ULA or multicast one is
+//! left out, and a name with none left is refused (then checked again by
+//! didwebvh-rs's `guarded_dns_resolver`). Leaving them out rather than refusing
+//! the name is as safe, since nothing but the checked addresses is connected
+//! to, and lets a server fetch its own did:web where its resolver answers the
+//! machine's own name with every interface address (systemd-resolved does). A redirect
 //! is followed only to `https://` at a public name. [`allow_private_hosts`] lifts
 //! this for tests and local development.
 
@@ -384,11 +388,41 @@ fn client(guarded: bool) -> reqwest::Client {
         .redirect(redirect_policy())
         .no_proxy();
     let builder = if guarded {
-        builder.dns_resolver(didwebvh_rs::host_policy::guarded_dns_resolver())
+        builder.dns_resolver(didwebvh_rs::host_policy::guarded_dns_resolver_with(
+            std::sync::Arc::new(PublicAddresses),
+        ))
     } else {
         builder
     };
     builder.build().expect("the did:web HTTP client")
+}
+
+/// Whether `ip` is on the public internet, by didwebvh-rs's table of ranges.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_public(ip: std::net::IpAddr) -> bool {
+    HostPolicy::PublicOnly.check_host(&ip.to_string()).is_ok()
+}
+
+/// Resolves a name to its public addresses only; none left is an error.
+#[cfg(not(target_arch = "wasm32"))]
+struct PublicAddresses;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl reqwest::dns::Resolve for PublicAddresses {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            // Port 0: reqwest substitutes the URL's port.
+            let public: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| is_public(a.ip()))
+                .collect();
+            if public.is_empty() {
+                return Err(format!("{host} has no public address").into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 /// `did:web` as a [`DIDResolver`](didcomm_core::resolver::DIDResolver).
@@ -548,6 +582,33 @@ impl DIDResolver for DidWeb {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_public_addresses_are_kept() {
+        for public in ["45.33.13.235", "2600:3c00::2000:80ff:fee7:51be"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for private in [
+            "172.17.0.1",
+            "172.18.0.1",
+            "127.0.0.1",
+            "10.0.0.1",
+            "fe80::2000:80ff:fee7:51be",
+            "::1",
+            "fd00::1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_name_with_only_private_addresses_is_refused() {
+        use reqwest::dns::Resolve;
+        let refused = PublicAddresses.resolve("localhost".parse().unwrap()).await;
+        assert!(refused.is_err());
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;

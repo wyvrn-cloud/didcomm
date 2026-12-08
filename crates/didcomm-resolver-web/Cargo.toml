@@ -23,6 +23,8 @@ thiserror = "1"
 # since that feature doesn't build there and only the name check applies anyway.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 didwebvh-rs = "0.8"
+# The name's addresses looked up, to keep only the public ones (PublicAddresses).
+tokio = { version = "1", features = ["net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -534,6 +534,15 @@ impl MessageQueueStore for InMemoryQueueStore {
         }
         Ok(())
     }
+
+    async fn purge(&self, recipient_did: &str) -> Result<usize, StoreError> {
+        Ok(self
+            .queues
+            .write()
+            .expect("lock poisoned")
+            .remove(recipient_did)
+            .map_or(0, |queue| queue.len()))
+    }
 }
 
 /// Extracts the raw packed bytes from an attachment's `data`, in any shape a sender
@@ -643,9 +652,17 @@ where
                             RegisterOutcome::AlreadyOwnedByOther => "failed",
                         },
                         "remove" => {
-                            self.registrations
-                                .unregister(&sender, recipient_did)
-                                .await?;
+                            // Its mail goes with it: never kept for whoever registers
+                            // the DID next (security review 2026-12, MED-1). Only the
+                            // owner's remove does anything.
+                            if self.registrations.owner_of(recipient_did).await?.as_deref()
+                                == Some(sender.as_str())
+                            {
+                                self.registrations
+                                    .unregister(&sender, recipient_did)
+                                    .await?;
+                                self.queues.purge(recipient_did).await?;
+                            }
                             "success"
                         }
                         _ => "success",
@@ -1007,6 +1024,30 @@ mod tests {
                 .unwrap();
             let reply = mediator.handle_message(&packed.message).await.unwrap();
             assert!(reply.is_none());
+        });
+    }
+
+    /// Security review 2026-12, MED-1: the in-memory queue can be emptied for a
+    /// recipient as a registration goes, as the trait has it.
+    #[test]
+    fn purge_empties_one_recipients_queue() {
+        pollster::block_on(async {
+            let queues = InMemoryQueueStore::default();
+            queues
+                .enqueue("did:example:r1", b"a".to_vec())
+                .await
+                .unwrap();
+            queues
+                .enqueue("did:example:r1", b"b".to_vec())
+                .await
+                .unwrap();
+            queues
+                .enqueue("did:example:r2", b"c".to_vec())
+                .await
+                .unwrap();
+            assert_eq!(queues.purge("did:example:r1").await.unwrap(), 2);
+            assert_eq!(queues.count("did:example:r1").await.unwrap(), 0);
+            assert_eq!(queues.count("did:example:r2").await.unwrap(), 1);
         });
     }
 

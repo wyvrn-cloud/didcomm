@@ -443,6 +443,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_account_of_twenty_trusted_phones_resolves() {
+        // Every device trusted and with a credential key naming its Device DID, two
+        // recovery keys and a public address: as long as a Wyvrn account's DID gets.
+        let ka = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        let au = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let endpoint = "https://mediator.wyvrn.app";
+        let device = generate_multi_device_did(&[au], &[ka], endpoint).unwrap();
+        let credentials: Vec<(&str, &str)> = (0..20).map(|_| (au, device.as_str())).collect();
+        let did = generate_multi_device_did_with_recovery_keys(
+            &[au; 20],
+            &[ka; 20],
+            &credentials,
+            &[("recovery-1", au), ("recovery-2", au)],
+            endpoint,
+            &["did:web:id.wyvrn.app:someone"],
+            Some("2026-10-12T10:00:00Z"),
+            Some("2026-12-07T10:00:00Z"),
+        )
+        .unwrap();
+        assert!(did.len() > 32 * 1024 && did.len() < didcomm_resolver_peer::MAX_PEER_DID_LEN);
+        let started = std::time::Instant::now();
+        assert!(didcomm_resolver_peer::peer4::resolve(&did).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
     fn generates_a_did_peer_4_with_a_key_agreement_key() {
         let generated = generate_did().unwrap();
         assert!(generated.did.starts_with("did:peer:4"));

@@ -11,9 +11,11 @@ pub use peer2::*;
 /// The longest `did:peer` resolved. Its document is base58 (did:peer:4) or carries
 /// base58 keys (did:peer:2), and base58 decoding is quadratic in the length, so a
 /// crafted DID of a megabyte cost over a minute of CPU on every message naming it
-/// (security review 2026-12, LIB-1). A long-form did:peer:4 for an account of
-/// several devices is a few KiB; 32 KiB is room for dozens.
-pub const MAX_PEER_DID_LEN: usize = 32 * 1024;
+/// (security review 2026-12, LIB-1). A Wyvrn account's long-form did:peer:4 is
+/// about 1.6 KiB a device at most (a trusted phone with a credential key, whose
+/// Device DID it names): 20 such devices and two recovery keys come to 33 KiB.
+/// 64 KiB holds about 40, and decodes in a few milliseconds.
+pub const MAX_PEER_DID_LEN: usize = 64 * 1024;
 
 /// How a DID too long to resolve is named in an error: its start and its length,
 /// not the whole of it.

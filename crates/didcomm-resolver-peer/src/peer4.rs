@@ -453,7 +453,11 @@ pub fn generate_with_unbound_keys(
 }
 
 fn decode_doc(encoded_doc: &str) -> Result<Value, Peer4Error> {
-    let decoded = multibase::decode_self_describing(encoded_doc)?;
+    // base58btc, as a long-form did:peer:4 always is, by the quicker decoder.
+    let decoded = match encoded_doc.strip_prefix('z') {
+        Some(base58) => multibase::decode_base58btc_long(base58)?,
+        None => multibase::decode_self_describing(encoded_doc)?,
+    };
     let value = decoded
         .strip_prefix(MULTICODEC_JSON.as_slice())
         .ok_or(Peer4Error::UnsupportedMulticodec)?;

@@ -56,6 +56,57 @@ pub fn decode_self_describing(value: impl AsRef<str>) -> Result<Vec<u8>, DecodeE
     Ok(bytes)
 }
 
+/// Decode a base58btc string (no multibase prefix character) in time that, though
+/// still quadratic, is about twenty times less than [`decode_base58btc`]'s: five
+/// characters at a time into 32-bit limbs, rather than one into bytes. For values
+/// that may be long, a long-form `did:peer:4`'s document (security review 2026-12,
+/// LIB-1); the same bytes as [`decode_base58btc`].
+pub fn decode_base58btc_long(value: impl AsRef<str>) -> Result<Vec<u8>, DecodeError> {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut digit = [u8::MAX; 128];
+    for (index, &character) in ALPHABET.iter().enumerate() {
+        digit[character as usize] = index as u8;
+    }
+    let input = value.as_ref().as_bytes();
+    let zeros = input
+        .iter()
+        .take_while(|&&character| character == b'1')
+        .count();
+    // Little-endian limbs of the number the characters after the leading ones spell.
+    let mut limbs: Vec<u32> = Vec::with_capacity(input.len() * 733 / 4000 + 1);
+    for chunk in input[zeros..].chunks(5) {
+        let mut multiplier: u64 = 1;
+        let mut addend: u64 = 0;
+        for &character in chunk {
+            let value = *digit
+                .get(character as usize)
+                .filter(|&&value| value != u8::MAX)
+                .ok_or(DecodeError(multibase::Error::InvalidBaseString))?;
+            multiplier *= 58;
+            addend = addend * 58 + value as u64;
+        }
+        let mut carry = addend;
+        for limb in limbs.iter_mut() {
+            let product = *limb as u64 * multiplier + carry;
+            *limb = product as u32;
+            carry = product >> 32;
+        }
+        while carry > 0 {
+            limbs.push(carry as u32);
+            carry >>= 32;
+        }
+    }
+    let mut bytes = vec![0u8; zeros];
+    let significant: Vec<u8> = limbs
+        .iter()
+        .rev()
+        .flat_map(|limb| limb.to_be_bytes())
+        .skip_while(|&byte| byte == 0)
+        .collect();
+    bytes.extend(significant);
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +117,32 @@ mod tests {
         assert_eq!(encoded, "SGVsbG8gd29ybGQh");
         assert!(!encoded.contains('='));
         assert_eq!(decode(&encoded).unwrap(), b"Hello world!");
+    }
+
+    #[test]
+    fn the_long_base58_decoder_gives_the_same_bytes() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        for length in [0usize, 1, 2, 5, 31, 32, 33, 100, 1000, 4097] {
+            let mut bytes: Vec<u8> = (0..length)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            if length > 3 {
+                bytes[0] = 0;
+                bytes[1] = 0;
+            }
+            let encoded = encode_base58btc(&bytes);
+            assert_eq!(decode_base58btc_long(&encoded).unwrap(), bytes, "{length}");
+            assert_eq!(
+                decode_base58btc_long(&encoded).unwrap(),
+                decode_base58btc(&encoded).unwrap()
+            );
+        }
+        assert!(decode_base58btc_long("0OIl").is_err());
+        assert!(decode_base58btc_long("abc\u{e9}").is_err());
     }
 }

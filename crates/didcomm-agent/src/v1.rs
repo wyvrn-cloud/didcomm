@@ -391,9 +391,10 @@ impl Agent {
             expired: false,
             expires_time_invalid: false,
         };
-        if received.sender_key.is_some() {
-            received.sender = self.connection_of(&received).and_then(|c| c.their_did);
-        }
+        // The peer of the connection whose peer's key sent it; not of the one whose
+        // own key it was sent to, which anyone who knows that key can send to
+        // (security review 2026-12 (re-review), LIB-R2).
+        received.sender = self.connection_from(&received).and_then(|c| c.their_did);
         self.note_activity(&received);
         Ok(received)
     }

@@ -115,25 +115,52 @@ impl Agent {
 
     /// The connection a v1 message came on: the one whose own key it was sent to,
     /// or else the one whose peer uses the key it was sent from.
+    ///
+    /// Not who sent it: see [`connection_from`](Self::connection_from).
     pub fn connection_of(&self, received: &Received) -> Option<Connection> {
-        let book = self.book();
-        let to = received.recipient_kid.as_str();
-        book.connections
-            .iter()
-            .find(|c| {
-                c.my_secret
-                    .as_deref()
-                    .and_then(key_of_secret)
-                    .is_some_and(|k| didcomm_v1::kid_for_verkey(&k) == to)
-            })
-            .cloned()
+        self.connection_of_my_key(&received.recipient_kid)
             .or_else(|| {
-                drop(book);
                 received
                     .sender_key
                     .as_deref()
                     .and_then(|k| self.connection_by_key(k))
             })
+    }
+
+    /// The connection a v1 message came from: the one whose peer uses the key that
+    /// authcrypted it. When it was sent to a connection's own key, only that
+    /// connection, and only if its peer uses that key. `None` for an anoncrypted
+    /// message, or one from a key no connection's peer uses.
+    ///
+    /// Not [`connection_of`](Self::connection_of), which also matches by the key a
+    /// message was sent to: anyone who knows a connection's own key (its v1
+    /// mediator, for one) can authcrypt to it from a key of their own, and was taken
+    /// for that connection's peer (security review 2026-12 (re-review), LIB-R2).
+    pub fn connection_from(&self, received: &Received) -> Option<Connection> {
+        let sender_key = received.sender_key.as_deref()?;
+        let peer_uses = |c: &Connection| {
+            c.their_service
+                .as_ref()
+                .is_some_and(|s| s.recipient_keys.iter().any(|k| k == sender_key))
+        };
+        match self.connection_of_my_key(&received.recipient_kid) {
+            Some(connection) => peer_uses(&connection).then_some(connection),
+            None => self.connection_by_key(sender_key),
+        }
+    }
+
+    /// The connection whose own key is `verkey`.
+    fn connection_of_my_key(&self, verkey: &str) -> Option<Connection> {
+        self.book()
+            .connections
+            .iter()
+            .find(|c| {
+                c.my_secret
+                    .as_deref()
+                    .and_then(key_of_secret)
+                    .is_some_and(|k| didcomm_v1::kid_for_verkey(&k) == verkey)
+            })
+            .cloned()
     }
 
     /// The connection whose peer uses `verkey`.
@@ -220,10 +247,9 @@ impl Agent {
     /// A responder's handshake completes with `complete`, or with any other message
     /// from the peer (RFC 0023).
     pub(crate) fn note_activity(&self, received: &Received) {
-        if received.sender_key.is_none() {
-            return;
-        }
-        if let Some(mut connection) = self.connection_of(received) {
+        // Only a message from the peer's own key (security review 2026-12
+        // (re-review), LIB-R2).
+        if let Some(mut connection) = self.connection_from(received) {
             if connection.state == ConnectionState::ResponseSent {
                 connection.state = ConnectionState::Completed;
                 self.save_connection(&connection);

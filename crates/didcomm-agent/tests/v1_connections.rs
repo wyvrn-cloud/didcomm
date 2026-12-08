@@ -152,6 +152,41 @@ async fn accepting_an_invitation_url_connects_both_sides() {
 }
 
 #[tokio::test]
+async fn a_v1_message_to_a_connections_key_from_another_key_is_not_from_its_peer() {
+    // security review 2026-12 (re-review), LIB-R2: whoever knows a connection's own
+    // key (its v1 mediator, say) authcrypted to it from a key of their own, and the
+    // message was taken as from the connection's peer.
+    use askar_crypto::{alg::ed25519::Ed25519KeyPair, repr::KeyGen, repr::KeyPublicBytes};
+    let bob = start_bob().await;
+    let alice = alice();
+    let connection = alice
+        .accept_invitation(&bob.create_invitation("Bob").unwrap(), "Alice")
+        .await
+        .unwrap();
+    let to = Ed25519KeyPair::from_public_bytes(
+        &didcomm_v1::decode_verkey(&alice.my_v1_verkey(&connection)).unwrap(),
+    )
+    .unwrap();
+    let message = json!({"@type": BASICMESSAGE_V1, "content": "it's Bob, honest", "sent_time": "2026-10-02T00:00:00Z"});
+    let bytes = serde_json::to_vec(&message).unwrap();
+
+    let mallory = Ed25519KeyPair::random().unwrap();
+    let forged = didcomm_v1::pack_message(&[to.clone()], Some(&mallory), &bytes).unwrap();
+    let received = alice.receive(forged.as_bytes()).await.unwrap();
+    assert_eq!(
+        received.sender_key.as_deref(),
+        Some(didcomm_v1::kid_for_verkey(&mallory).as_str())
+    );
+    assert_eq!(received.sender, None);
+
+    // From Bob's own key, it is Bob's.
+    let genuine =
+        didcomm_v1::pack_message(&[to], Some(bob.identity().verification_key()), &bytes).unwrap();
+    let received = alice.receive(genuine.as_bytes()).await.unwrap();
+    assert_eq!(received.sender.as_deref(), Some(bob.v1_did().as_str()));
+}
+
+#[tokio::test]
 async fn v1_messages_flow_on_a_connection() {
     let bob = start_bob().await;
     let alice = alice();

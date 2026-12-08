@@ -8,12 +8,25 @@
 //! dropped, and a failed lookup remembered for [`FAILED_TTL_SECS`] so it isn't
 //! fetched again for every message naming it. Each fetch is put to the
 //! process-wide [fetch gate](didcomm_core::resolver::set_fetch_gate) first.
+//!
+//! Only public hosts are fetched (security review 2026-12, LIB-2), as for
+//! `did:webvh`: whoever hands over a DID chooses where this fetches from, and a
+//! server resolves the DIDs strangers name. So a host that is an IP address is
+//! refused (the did:web spec: the identifier "MUST NOT include IP addresses"),
+//! a non-public name (`localhost`, `*.local`, a single label, ...) too, and off
+//! wasm the client resolves names through didwebvh-rs's `guarded_dns_resolver`,
+//! which refuses a name with any loopback, private, link-local, CGNAT, ULA or
+//! multicast address and connects only to the addresses it checked. A redirect
+//! is followed only to `https://` at a public name. [`allow_private_hosts`] lifts
+//! this for tests and local development.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use didcomm_core::resolver::{DIDResolver, ResolutionError};
+use didwebvh_rs::host_policy::HostPolicy;
 use serde_json::Value;
 
 const CACHE_TTL_SECS: f64 = 1800.0;
@@ -66,6 +79,56 @@ pub enum DidWebError {
     Request(#[from] reqwest::Error),
     #[error("the did:web {0} document is larger than a DID document is")]
     TooLarge(String),
+    #[error("the did:web {did} is not at a public host: {why}")]
+    NotPublic { did: String, why: String },
+}
+
+/// Whether this process resolves `did:web`s at private hosts (see
+/// [`allow_private_hosts`]).
+static PRIVATE_HOSTS: AtomicBool = AtomicBool::new(false);
+
+/// For tests and local development only: from now on this process resolves
+/// `did:web`s at loopback and private-network hosts too, and `localhost` and
+/// `*.localhost` over plain `http://`, as `didcomm_resolver_webvh`'s function of
+/// the same name does for `did:webvh`. By default only public hosts are fetched
+/// (security review 2026-12, LIB-2). A host that is an IP address is refused
+/// either way: the did:web spec says the identifier "MUST NOT include IP
+/// addresses".
+///
+/// A call in code, never a setting: nothing a deployment is configured with can
+/// turn it on. A failure already cached is kept for its minute.
+pub fn allow_private_hosts() {
+    PRIVATE_HOSTS.store(true, Ordering::Relaxed);
+}
+
+fn private_hosts_allowed() -> bool {
+    PRIVATE_HOSTS.load(Ordering::Relaxed)
+}
+
+/// Whether `host` (as a URL gives it: lower case, IPv6 in brackets, IPv4 in
+/// dotted decimal whatever form it was written in) is an IP address.
+fn is_ip_literal(host: &str) -> bool {
+    host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// Why `host`, a URL's host, isn't one a did:web is fetched from, if it isn't.
+/// The name half; off wasm the client checks what the name resolves to.
+fn host_refusal(host: &str) -> Option<String> {
+    if is_ip_literal(host) {
+        return Some(format!("{host} is an IP address, not a domain name"));
+    }
+    let policy = if private_hosts_allowed() {
+        HostPolicy::AllowPrivate
+    } else {
+        HostPolicy::PublicOnly
+    };
+    policy.check_host(host).err().map(|e| e.to_string())
+}
+
+/// RFC 6761's loopback names, fetched over `http://` once private hosts are
+/// allowed (there is no certificate for them).
+fn is_loopback_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
 }
 
 /// The most a DID document may be: anything bigger isn't one, and isn't read
@@ -73,11 +136,19 @@ pub enum DidWebError {
 pub const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
 /// Convert a `did:web` DID into the URI its DID Document is expected to live at,
-/// mirroring `DIDWeb._did_to_uri`.
+/// mirroring `DIDWeb._did_to_uri`. An error for a host this doesn't fetch from:
+/// one that isn't a domain name (an IP address, or anything with characters a
+/// name doesn't have, such as `user@host`), or isn't public (see
+/// [`allow_private_hosts`]).
 pub fn did_to_uri(did: &str) -> Result<String, DidWebError> {
     let segments: Vec<&str> = did.split(':').collect();
     if segments.len() < 3 || segments[0] != "did" || segments[1] != "web" || segments[2].is_empty()
     {
+        return Err(DidWebError::InvalidDid(did.to_string()));
+    }
+    // Labels and a port only: nothing that a URL would read as user info, a
+    // path or another host.
+    if !is_host_and_port(segments[2]) {
         return Err(DidWebError::InvalidDid(did.to_string()));
     }
     let hostname = segments[2].to_lowercase().replace("%3a", ":");
@@ -86,7 +157,34 @@ pub fn did_to_uri(did: &str) -> Result<String, DidWebError> {
     } else {
         ".well-known".to_string()
     };
-    Ok(format!("https://{hostname}/{path}/did.json"))
+    // The host as the client will read it (`0x7f.1` is 127.0.0.1 to a URL).
+    let not_public = |why: String| DidWebError::NotPublic {
+        did: did.to_string(),
+        why,
+    };
+    let parsed = reqwest::Url::parse(&format!("https://{hostname}/"))
+        .map_err(|_| DidWebError::InvalidDid(did.to_string()))?;
+    let host = parsed.host_str().unwrap_or_default();
+    if let Some(why) = host_refusal(host) {
+        return Err(not_public(why));
+    }
+    let scheme = if private_hosts_allowed() && is_loopback_name(host) {
+        "http"
+    } else {
+        "https"
+    };
+    Ok(format!("{scheme}://{hostname}/{path}/did.json"))
+}
+
+/// One or more host labels, and an optional `%3A`-encoded port.
+fn is_host_and_port(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let host = match lower.split_once("%3a") {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return false,
+        None => lower.as_str(),
+    };
+    host.split('.').all(is_valid_label)
 }
 
 /// Check whether a string has the shape of a resolvable `did:web` DID.
@@ -110,7 +208,7 @@ pub fn is_did_web(did: &str) -> bool {
     let Some(hostname) = segments.next() else {
         return false;
     };
-    if !looks_like_hostname(hostname) {
+    if !looks_like_hostname(hostname) || did_to_uri(did).is_err() {
         return false;
     }
     segments.all(|seg| {
@@ -244,9 +342,62 @@ struct Cache {
     uses: u64,
 }
 
+/// The most redirects followed for one document.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_REDIRECTS: usize = 3;
+
+/// A redirect is followed only to `https://` at a public name, which the
+/// guarded resolver then checks again by address (security review 2026-12,
+/// LIB-2): not to `http://`, an IP address or a private name, as reqwest's
+/// default policy would. Once private hosts are allowed, anywhere.
+#[cfg(not(target_arch = "wasm32"))]
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many redirects resolving a did:web");
+        }
+        if private_hosts_allowed() {
+            return attempt.follow();
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            let why = format!(
+                "a did:web redirect to {}:// refused: https only",
+                url.scheme()
+            );
+            return attempt.error(why);
+        }
+        match host_refusal(url.host_str().unwrap_or_default()) {
+            Some(why) => attempt.error(format!("a did:web redirect refused: {why}")),
+            None => attempt.follow(),
+        }
+    })
+}
+
+/// The client a did:web is fetched with: public hosts only, through
+/// didwebvh-rs's guarded resolver (`guarded`), or any (`!guarded`, once
+/// [`allow_private_hosts`] says so). No proxy either way: a proxy resolves the
+/// name itself, past the guard.
+#[cfg(not(target_arch = "wasm32"))]
+fn client(guarded: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .redirect(redirect_policy())
+        .no_proxy();
+    let builder = if guarded {
+        builder.dns_resolver(didwebvh_rs::host_policy::guarded_dns_resolver())
+    } else {
+        builder
+    };
+    builder.build().expect("the did:web HTTP client")
+}
+
 /// `did:web` as a [`DIDResolver`](didcomm_core::resolver::DIDResolver).
 pub struct DidWeb {
+    /// Public hosts only.
     client: reqwest::Client,
+    /// Any host, used only once [`allow_private_hosts`] is called.
+    #[cfg(not(target_arch = "wasm32"))]
+    private_client: reqwest::Client,
     cache: Mutex<Cache>,
     capacity: usize,
 }
@@ -259,6 +410,11 @@ impl DidWeb {
     /// One that keeps at most `capacity` DIDs (at least one).
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            client: client(true),
+            #[cfg(not(target_arch = "wasm32"))]
+            private_client: client(false),
+            #[cfg(target_arch = "wasm32")]
             client: reqwest::Client::new(),
             cache: Mutex::new(Cache::default()),
             capacity: capacity.max(1),
@@ -349,9 +505,15 @@ impl DidWeb {
         }
         // Refused by the gate: not cached, since it says nothing about the DID.
         didcomm_core::resolver::check_fetch(did)?;
-        let outcome = fetch(&self.client, did, uri)
-            .await
-            .map_err(|e| e.to_string());
+        #[cfg(not(target_arch = "wasm32"))]
+        let client = if private_hosts_allowed() {
+            &self.private_client
+        } else {
+            &self.client
+        };
+        #[cfg(target_arch = "wasm32")]
+        let client = &self.client;
+        let outcome = fetch(client, did, uri).await.map_err(|e| e.to_string());
         self.remember(did, outcome.clone());
         outcome.map_err(ResolutionError::Resolution)
     }
@@ -550,6 +712,106 @@ mod tests {
             .is_ok());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         didcomm_core::resolver::set_fetch_gate(None);
+    }
+
+    /// Security review 2026-12, LIB-2: no IP address, in any form a URL reads as
+    /// one, no non-public name, nothing a URL would read as another host.
+    #[test]
+    fn only_public_domain_names_are_fetched() {
+        for did in [
+            "did:web:169.254.169.254",
+            "did:web:10.0.0.5%3A8443:admin:x",
+            "did:web:127.0.0.1",
+            "did:web:8.8.8.8",
+            "did:web:0x7f.1",
+            "did:web:2130706433",
+            "did:web:localhost%3A8080",
+            "did:web:api.localhost",
+            "did:web:printer.local",
+            "did:web:metadata.internal",
+            "did:web:metadata",
+        ] {
+            assert!(
+                matches!(did_to_uri(did), Err(DidWebError::NotPublic { .. })),
+                "{did}: {:?}",
+                did_to_uri(did)
+            );
+            assert!(!is_did_web(did), "{did}");
+        }
+        for did in [
+            "did:web:user@example.com",
+            "did:web:example.com%2F@10.0.0.1",
+            "did:web:[::1]",
+            "did:web:example.com%3A80%3A81",
+        ] {
+            assert!(did_to_uri(did).is_err(), "{did}");
+            assert!(!is_did_web(did), "{did}");
+        }
+    }
+
+    /// Serves one redirect to `location`, and says whether it was asked.
+    fn redirect_once(location: String) -> (String, std::sync::mpsc::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = asked.send(());
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}/did.json"), was_asked)
+    }
+
+    /// Security review 2026-12, LIB-2: a did:web host can't send the fetch on to
+    /// plain http, an IP address or a private name. (These start at a local
+    /// address, as a test must; `did_to_uri` keeps a DID from doing that.)
+    #[tokio::test]
+    async fn a_redirect_goes_only_to_https_at_a_public_name() {
+        let resolver = DidWeb::new();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = target.local_addr().unwrap().port();
+        for location in [
+            format!("http://127.0.0.1:{port}/x"),
+            format!("https://127.0.0.1:{port}/x"),
+            format!("https://[::1]:{port}/x"),
+            format!("https://localhost:{port}/x"),
+            format!("https://metadata.internal:{port}/x"),
+        ] {
+            let (uri, _) = redirect_once(location.clone());
+            let did = format!("did:web:redirect-{port}-{}.example", location.len());
+            let err = resolver.resolve_at(&did, &uri).await.unwrap_err();
+            assert!(
+                err.to_string().contains("failed to fetch"),
+                "{location}: {err}"
+            );
+        }
+        target.set_nonblocking(true).unwrap();
+        assert!(target.accept().is_err(), "a refused redirect was followed");
+    }
+
+    /// Security review 2026-12, LIB-2: the client checks what a name resolves to
+    /// (here, a name the guard knows is local without asking DNS).
+    #[tokio::test]
+    async fn a_name_that_is_not_public_is_not_connected_to() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let resolver = DidWeb::new();
+        let err = resolver
+            .resolve_at(
+                "did:web:guarded.example",
+                &format!("http://localhost:{port}/did.json"),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to fetch"), "{err}");
+        assert!(listener.accept().is_err(), "connected to localhost");
     }
 
     #[tokio::test]

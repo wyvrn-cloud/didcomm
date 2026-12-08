@@ -1541,6 +1541,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "didcomm-core",
+ "didwebvh-rs",
  "js-sys",
  "reqwest",
  "serde_json",

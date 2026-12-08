@@ -21,6 +21,7 @@
 
 use async_trait::async_trait;
 use didcomm_core::resolver::{DIDResolver, ResolutionError};
+use didcomm_multiformats::multikey::MAX_MULTIKEY_LEN;
 use didcomm_multiformats::{multibase, multicodec};
 use serde_json::{json, Value};
 
@@ -37,10 +38,10 @@ pub enum KeyResolverError {
 
 /// Check whether a string has the shape of a `did:key` DID: `did:key:` followed by a
 /// self-describing multibase value. Doesn't validate that the payload decodes to a
-/// supported multicodec -- `resolve` does that.
+/// supported multicodec -- `resolve` does that. Not one longer than any key.
 pub fn is_did_key(did: &str) -> bool {
     did.strip_prefix("did:key:")
-        .is_some_and(|suffix| !suffix.is_empty())
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.len() <= MAX_MULTIKEY_LEN)
 }
 
 /// Resolve a `did:key` DID into its DID Document.
@@ -50,6 +51,17 @@ pub fn resolve(did: &str) -> Result<Value, KeyResolverError> {
         .ok_or_else(|| KeyResolverError::InvalidDid(did.to_string()))?;
     if suffix.is_empty() {
         return Err(KeyResolverError::InvalidDid(did.to_string()));
+    }
+    // The suffix is the key itself, and base58 decoding is quadratic in its length:
+    // a megabyte `did:key` named as an authcrypt sender (`skid`) is resolved before
+    // anything is decrypted, and cost minutes of CPU from one stranger's message
+    // (security review 2026-12 (re-review), LIB-R1).
+    if suffix.len() > MAX_MULTIKEY_LEN {
+        let start: String = suffix.chars().take(48).collect();
+        return Err(KeyResolverError::InvalidDid(format!(
+            "did:key:{start}... is {} characters, longer than any key ({MAX_MULTIKEY_LEN})",
+            suffix.len()
+        )));
     }
 
     let decoded = multibase::decode_self_describing(suffix)?;
@@ -151,6 +163,19 @@ mod tests {
         assert!(!is_did_key("did:peer:2.Vz6Mk"));
         assert!(resolve("did:key:").is_err());
         assert!(resolve("did:key:not-valid-multibase!").is_err());
+    }
+
+    #[test]
+    fn a_did_key_longer_than_any_key_is_refused_before_decoding() {
+        // security review 2026-12 (re-review), LIB-R1: seconds of base58 if decoded.
+        let huge = format!("did:key:z6Mk{}", "2".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert!(!is_did_key(&huge));
+        assert!(matches!(
+            resolve(&huge),
+            Err(KeyResolverError::InvalidDid(_))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

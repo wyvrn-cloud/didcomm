@@ -71,7 +71,7 @@ impl V1Service {
 
 /// The `did:key` for an Ed25519 verkey (bare base58).
 pub fn verkey_to_did_key(verkey: &str) -> Result<String, AgentError> {
-    let bytes = multibase::decode_base58btc(verkey).map_err(|e| AgentError::Key(e.to_string()))?;
+    let bytes = didcomm_v1::decode_verkey(verkey).map_err(|e| AgentError::Key(e.to_string()))?;
     Ok(format!(
         "did:key:{}",
         multikey::encode(multicodec::ED25519_PUB, &bytes)
@@ -89,7 +89,10 @@ pub fn verkey_from_key_ref(key_ref: &str) -> Option<String> {
     if key_ref.contains(':') || key_ref.contains('#') {
         return None;
     }
-    let bytes = multibase::decode_base58btc(key_ref).ok()?;
+    // Key references come from peers' invitations, messages and DID documents; none
+    // is decoded past the length of a key (security review 2026-12 (re-review),
+    // LIB-R1). `multikey::decode` above caps a did:key the same way.
+    let bytes = didcomm_v1::decode_verkey(key_ref).ok()?;
     (bytes.len() == 32).then(|| key_ref.to_string())
 }
 
@@ -97,9 +100,14 @@ pub fn verkey_from_key_ref(key_ref: &str) -> Option<String> {
 /// legacy `Ed25519VerificationKey2020` multibase value).
 fn verkey_of_method(method: &Value) -> Option<String> {
     if let Some(b58) = method["publicKeyBase58"].as_str() {
-        return Some(b58.to_string());
+        // Decoded later, by `didcomm_v1::decode_verkey`; not taken if it can't be.
+        return (b58.len() <= didcomm_v1::MAX_VERKEY_LEN).then(|| b58.to_string());
     }
     let multibase_value = method["publicKeyMultibase"].as_str()?;
+    // security review 2026-12 (re-review), LIB-R1: no key is longer.
+    if multibase_value.len() > multikey::MAX_MULTIKEY_LEN {
+        return None;
+    }
     if let Ok((codec, bytes)) = multikey::decode(multibase_value) {
         return (codec == multicodec::ED25519_PUB).then(|| multibase::encode_base58btc(bytes));
     }
@@ -401,7 +409,7 @@ impl Agent {
             .as_deref()
             .ok_or(AgentError::NoReturnAddress)?;
         let to = Ed25519KeyPair::from_public_bytes(
-            &multibase::decode_base58btc(to).map_err(|e| AgentError::Key(e.to_string()))?,
+            &didcomm_v1::decode_verkey(to).map_err(|e| AgentError::Key(e.to_string()))?,
         )
         .map_err(|e| AgentError::Key(e.to_string()))?;
         // From the key it was sent to: a connection's own, or the agent's.
@@ -503,7 +511,7 @@ pub fn verify_attachment(
         }
     }
     let key = Ed25519KeyPair::from_public_bytes(
-        &multibase::decode_base58btc(&verkey).map_err(|e| invalid(&e.to_string()))?,
+        &didcomm_v1::decode_verkey(&verkey).map_err(|e| invalid(&e.to_string()))?,
     )
     .map_err(|e| invalid(&e.to_string()))?;
     let signature = multibase::decode(

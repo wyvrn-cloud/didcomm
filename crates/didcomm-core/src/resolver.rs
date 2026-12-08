@@ -100,6 +100,26 @@ pub fn check_fetch(did: &str) -> Result<(), ResolutionError> {
     }
 }
 
+/// The longest DID resolved, by any resolver: the longest `did:peer` taken (a
+/// Wyvrn account's did:peer:4 with about 40 devices). A DID arrives in an
+/// authcrypt `skid`, a JWS `kid` or a `from_prior` before anything is decrypted or
+/// verified, and resolvers decode it (base58 for `did:key` and `did:peer`, which is
+/// quadratic), so no resolver is handed one longer than this (security review
+/// 2026-12 (re-review), LIB-R1).
+pub const MAX_DID_LEN: usize = 64 * 1024;
+
+/// Refuses a DID longer than [`MAX_DID_LEN`], naming its start and length.
+pub fn check_did_len(did: &str) -> Result<(), ResolutionError> {
+    if did.len() <= MAX_DID_LEN {
+        return Ok(());
+    }
+    let start: String = did.chars().take(48).collect();
+    Err(ResolutionError::Resolution(format!(
+        "{start}... is {} bytes, longer than any DID resolved ({MAX_DID_LEN})",
+        did.len()
+    )))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -129,6 +149,7 @@ mod imp {
 
         /// Resolve a DID and parse the result into a [`DidDocument`].
         async fn resolve_and_parse(&self, did: &str) -> Result<DidDocument, ResolutionError> {
+            check_did_len(did)?;
             let doc = self.resolve(did).await?;
             Ok(DidDocument::deserialize(doc)?)
         }
@@ -181,6 +202,7 @@ mod imp {
         }
 
         async fn resolve(&self, did: &str) -> Result<Value, ResolutionError> {
+            check_did_len(did)?;
             match self.resolver_for(did) {
                 Some(resolver) => resolver.resolve(did).await,
                 None => Err(ResolutionError::MethodNotSupported(did.to_string())),
@@ -188,6 +210,7 @@ mod imp {
         }
 
         async fn resolve_fresh(&self, did: &str) -> Result<Option<Value>, ResolutionError> {
+            check_did_len(did)?;
             match self.resolver_for(did) {
                 Some(resolver) => resolver.resolve_fresh(did).await,
                 None => Err(ResolutionError::MethodNotSupported(did.to_string())),
@@ -215,6 +238,7 @@ mod imp {
         }
 
         async fn resolve_and_parse(&self, did: &str) -> Result<DidDocument, ResolutionError> {
+            check_did_len(did)?;
             let doc = self.resolve(did).await?;
             Ok(DidDocument::deserialize(doc)?)
         }
@@ -265,6 +289,7 @@ mod imp {
         }
 
         async fn resolve(&self, did: &str) -> Result<Value, ResolutionError> {
+            check_did_len(did)?;
             match self.resolver_for(did) {
                 Some(resolver) => resolver.resolve(did).await,
                 None => Err(ResolutionError::MethodNotSupported(did.to_string())),
@@ -272,6 +297,7 @@ mod imp {
         }
 
         async fn resolve_fresh(&self, did: &str) -> Result<Option<Value>, ResolutionError> {
+            check_did_len(did)?;
             match self.resolver_for(did) {
                 Some(resolver) => resolver.resolve_fresh(did).await,
                 None => Err(ResolutionError::MethodNotSupported(did.to_string())),

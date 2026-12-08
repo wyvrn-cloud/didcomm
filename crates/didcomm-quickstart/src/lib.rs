@@ -777,4 +777,51 @@ mod tests {
             assert!(setup_default(&bob).unpack(&short).await.is_err());
         });
     }
+
+    #[test]
+    fn an_authcrypt_naming_a_huge_did_key_as_its_sender_is_refused_at_once() {
+        // security review 2026-12 (re-review), LIB-R1: a stranger's authcrypt whose
+        // skid/apu is a did:key of hundreds of kilobytes was resolved, base58 and
+        // all, before anything was decrypted. Under the DID limit (the did:key's own
+        // limit catches it) and over it (the resolvers' common limit does).
+        use didcomm_multiformats::multibase;
+        let alice = generate_did().unwrap();
+        let bob = generate_did().unwrap();
+        pollster::block_on(async {
+            let message =
+                json!({"type": "https://didcomm.org/basicmessage/2.0/message", "body": {}});
+            let sender = setup_default(&alice);
+            let packed = sender
+                .packaging
+                .pack(
+                    &sender.crypto,
+                    sender.resolver.as_ref(),
+                    &sender.secrets,
+                    message.to_string().as_bytes(),
+                    &[&bob.did],
+                    Some(&alice.did),
+                    didcomm_core::crypto::Encoding::Json,
+                )
+                .await
+                .unwrap();
+            for length in [60_000, 200_000] {
+                let skid = format!("did:key:z6Mk{}#x", "2".repeat(length));
+                let mut jwe: serde_json::Value = serde_json::from_slice(&packed).unwrap();
+                let protected = multibase::decode(jwe["protected"].as_str().unwrap()).unwrap();
+                let mut protected: serde_json::Value = serde_json::from_slice(&protected).unwrap();
+                protected["skid"] = json!(skid);
+                protected["apu"] = json!(multibase::encode(&skid));
+                jwe["protected"] = json!(multibase::encode(protected.to_string()));
+                let forged = serde_json::to_vec(&jwe).unwrap();
+
+                // Refused for its length, before any base58 (which would take
+                // seconds at these sizes, and then fail on the codec instead).
+                let error = setup_default(&bob).unpack(&forged).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("longer than any"),
+                    "{length}: {error}"
+                );
+            }
+        });
+    }
 }

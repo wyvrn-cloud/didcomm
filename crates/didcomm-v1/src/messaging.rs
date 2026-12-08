@@ -157,7 +157,7 @@ async fn did_to_target(resolver: &dyn DIDResolver, did: &str) -> Result<Target, 
 }
 
 fn kid_to_public_key(kid: &str) -> Result<Ed25519KeyPair, V1MessagingError> {
-    let bytes = multibase::decode_base58btc(kid)?;
+    let bytes = crate::decode_verkey(kid)?;
     Ok(Ed25519KeyPair::from_public_bytes(&bytes)?)
 }
 
@@ -167,7 +167,7 @@ fn kid_to_public_key(kid: &str) -> Result<Ed25519KeyPair, V1MessagingError> {
 /// accepted and silently dropped -- and every mediator that reads either accepts this.
 fn forward_wrap(to: &str, message: &[u8]) -> Result<Vec<u8>, V1MessagingError> {
     let message_json: Value = serde_json::from_slice(message)?;
-    let to_bytes = multibase::decode_base58btc(to)?;
+    let to_bytes = crate::decode_verkey(to)?;
     let to_did_key = format!(
         "did:key:z{}",
         multibase::encode_base58btc(didcomm_multiformats::multicodec::wrap(

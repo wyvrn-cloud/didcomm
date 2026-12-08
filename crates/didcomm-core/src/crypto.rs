@@ -321,8 +321,10 @@ fn multikey_material(vm: &VerificationMethod) -> Result<Vec<u8>, CryptoServiceEr
 }
 
 /// The longest `publicKeyMultibase` / `publicKeyBase58` value taken: well past the
-/// longest key DIDComm uses (an uncompressed P-521 key, about 185 characters).
-pub const MAX_MULTIKEY_LEN: usize = 512;
+/// longest key DIDComm uses (an uncompressed P-521 key, about 185 characters). The
+/// same limit as a `did:key`'s and any other multikey's (security review 2026-12
+/// (re-review), LIB-R1).
+pub const MAX_MULTIKEY_LEN: usize = didcomm_multiformats::multikey::MAX_MULTIKEY_LEN;
 
 #[cfg(test)]
 mod tests {

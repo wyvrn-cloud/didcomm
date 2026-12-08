@@ -64,6 +64,23 @@ pub enum V1Error {
     InvalidSenderVerkey(String),
     #[error("no recognized recipient key")]
     NoRecognizedRecipient,
+    #[error("a verkey of {0} characters is longer than any verkey ({MAX_VERKEY_LEN})")]
+    VerkeyTooLong(usize),
+}
+
+/// The longest verkey (bare base58 Ed25519 key, 44 characters) decoded. base58
+/// decoding is quadratic in the length, and verkeys come from peers: a sealed
+/// sender, an invitation's or DID document's keys (security review 2026-12,
+/// LIB-1; re-review, LIB-R1).
+pub const MAX_VERKEY_LEN: usize = 64;
+
+/// The bytes of a verkey, refusing one longer than [`MAX_VERKEY_LEN`] before
+/// decoding it.
+pub fn decode_verkey(verkey: &str) -> Result<Vec<u8>, V1Error> {
+    if verkey.len() > MAX_VERKEY_LEN {
+        return Err(V1Error::VerkeyTooLong(verkey.len()));
+    }
+    Ok(multibase::decode_base58btc(verkey)?)
 }
 
 /// The DIDComm v1 kid for a verkey: a bare base58-encoded Ed25519 public key, no
@@ -194,13 +211,7 @@ pub fn unpack_message(
             .map_err(|e| V1Error::InvalidSenderVerkey(e.to_string()))?;
         // An Ed25519 verkey is 32 bytes, 44 base58 characters; anything much longer
         // would only cost quadratic decoding time (security review 2026-12, LIB-1).
-        if sender_vk_b58.len() > 64 {
-            return Err(V1Error::InvalidSenderVerkey(format!(
-                "{} characters, longer than any verkey",
-                sender_vk_b58.len()
-            )));
-        }
-        let sender_verkey_bytes = multibase::decode_base58btc(&sender_vk_b58)
+        let sender_verkey_bytes = decode_verkey(&sender_vk_b58)
             .map_err(|e| V1Error::InvalidSenderVerkey(e.to_string()))?;
         let sender_ed_pub = Ed25519KeyPair::from_public_bytes(&sender_verkey_bytes)?;
         let sender_xk_pub = sender_ed_pub.to_x25519_keypair();
@@ -260,5 +271,20 @@ mod tests {
 
         assert_eq!(plaintext, b"Hello world!");
         assert_eq!(sender_vk.as_deref(), Some(sender_kid.as_str()));
+    }
+
+    #[test]
+    fn a_verkey_longer_than_any_verkey_is_refused_before_decoding() {
+        // security review 2026-12 (re-review), LIB-R1: seconds of base58 if decoded.
+        let key = Ed25519KeyPair::random().unwrap();
+        let verkey = kid_for_verkey(&key);
+        assert_eq!(decode_verkey(&verkey).unwrap().len(), 32);
+        let huge = "2".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            decode_verkey(&huge),
+            Err(V1Error::VerkeyTooLong(200_000))
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

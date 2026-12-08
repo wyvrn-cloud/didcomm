@@ -264,6 +264,11 @@ pub struct UnpackResult {
     pub message: serde_json::Value,
     pub encrypted: bool,
     pub authenticated: bool,
+    /// It came encrypted to this agent, or is a bare signed message whose `to`
+    /// names one of its DIDs; a bare signed message to someone else is `false` and
+    /// not `authenticated`, though `signer_kid` verified (security review 2026-12,
+    /// LIB-3). Mirrors the wasm binding's `addressedToMe`.
+    pub addressed_to_me: bool,
     pub recipient_kid: String,
     pub sender_kid: Option<String>,
     /// The sender was hidden from the recipient's mediator: the message came as
@@ -508,6 +513,7 @@ impl DidcommMessagingStore {
             message,
             encrypted: result.encrypted,
             authenticated: result.authenticated,
+            addressed_to_me: result.addressed_to_me,
             recipient_kid: result.recipient_kid,
             sender_kid: result.sender_kid,
             sender_protected: result.sender_protected,

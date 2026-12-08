@@ -573,8 +573,12 @@ impl DidcommMessaging {
     }
 
     /// Unpack a received message. Returns a `Promise` resolving to
-    /// `{ message, encrypted, authenticated, recipientKid, senderKid?, senderProtected, signerKid?, authenticatedAs?, expired, expiresTimeInvalid }`, where
-    /// `message` is a plain JS object (not a JSON string). `expired`: more than 300 s
+    /// `{ message, encrypted, authenticated, addressedToMe, recipientKid, senderKid?, senderProtected, signerKid?, authenticatedAs?, expired, expiresTimeInvalid }`, where
+    /// `message` is a plain JS object (not a JSON string). `addressedToMe`: it came
+    /// encrypted to this agent, or is a bare signed message whose `to` names one of
+    /// its DIDs; a bare signed message to someone else is `false`, not
+    /// `authenticated` and has no `authenticatedAs`, though its `signerKid` verified
+    /// (security review 2026-12, LIB-3). `expired`: more than 300 s
     /// past its `expires_time`, returned all the same (DIDComm v2.1: expiry is the
     /// sender's to act on), for the handler to decide about. `expiresTimeInvalid`: its
     /// `expires_time` isn't an integer of epoch seconds, a malformed message to answer
@@ -611,6 +615,11 @@ impl DidcommMessaging {
             )?;
             js_sys::Reflect::set(
                 &out,
+                &"addressedToMe".into(),
+                &JsValue::from_bool(result.addressed_to_me),
+            )?;
+            js_sys::Reflect::set(
+                &out,
                 &"recipientKid".into(),
                 &JsValue::from_str(&result.recipient_kid),
             )?;
@@ -628,17 +637,9 @@ impl DidcommMessaging {
                 js_sys::Reflect::set(&out, &"signerKid".into(), &JsValue::from_str(signer_kid))?;
             }
             // The one DID it proves it is from (WYV-59): the authcrypt sender's,
-            // else the signer's.
-            if let Some(kid) = result
-                .sender_kid
-                .as_deref()
-                .or(result.signer_kid.as_deref())
-            {
-                js_sys::Reflect::set(
-                    &out,
-                    &"authenticatedAs".into(),
-                    &JsValue::from_str(kid.split('#').next().unwrap_or(kid)),
-                )?;
+            // else the signer's of a message addressed to this agent (LIB-3).
+            if let Some(did) = result.authenticated_as() {
+                js_sys::Reflect::set(&out, &"authenticatedAs".into(), &JsValue::from_str(did))?;
             }
             js_sys::Reflect::set(&out, &"expired".into(), &JsValue::from_bool(result.expired))?;
             js_sys::Reflect::set(

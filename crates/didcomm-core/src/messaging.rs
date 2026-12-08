@@ -199,7 +199,20 @@ pub struct UnpackResult {
     /// shape whichever encoding arrived; `plaintext_encoding` says which one that was.
     pub unpacked: Vec<u8>,
     pub encrypted: bool,
+    /// The sender is proved, to this agent as the message's recipient: an
+    /// authcrypt sender, or a signer of a message [`addressed_to_me`](Self::addressed_to_me).
+    /// A bare signed message addressed to someone else is not (its signature still
+    /// verifies: see `signer_kid`).
     pub authenticated: bool,
+    /// The message was meant for this agent: it came encrypted to one of its keys
+    /// (and, signed inside, names that recipient in `to`), or it is a bare signed
+    /// message whose `to` names a DID this agent holds a key-agreement secret for.
+    /// `false` for a plaintext, and for a bare signed message to someone else:
+    /// one handed on to this agent, which it may check the origin of as a third
+    /// party but mustn't act on as sent to it (DIDComm v2.1, "DIDComm Signed
+    /// Messages": `to` is there against surreptitious forwarding; security review
+    /// 2026-12, LIB-3).
+    pub addressed_to_me: bool,
     pub recipient_kid: String,
     pub sender_kid: Option<String>,
     /// The authcrypt sender was hidden from the hop before the recipient: the message
@@ -229,6 +242,19 @@ impl UnpackResult {
     /// The unpacked message, parsed as JSON.
     pub fn message(&self) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::from_slice(&self.unpacked)
+    }
+
+    /// The one DID the message proves to this agent it is from (WYV-59): the
+    /// authcrypt sender's, else the signer's -- the signer's only when the message
+    /// was [`addressed_to_me`](Self::addressed_to_me) (security review 2026-12,
+    /// LIB-3). What to act on, rather than `authenticated` alone.
+    pub fn authenticated_as(&self) -> Option<&str> {
+        let kid = match &self.sender_kid {
+            Some(sender) => sender,
+            None if self.addressed_to_me => self.signer_kid.as_ref()?,
+            None => return None,
+        };
+        Some(did_of(kid))
     }
 }
 
@@ -688,6 +714,7 @@ where
             // or returns an error, it never leaves it unset.
             encrypted: true,
             authenticated: metadata.sender_kid.is_some(),
+            addressed_to_me: true,
             recipient_kid: metadata.recip_key.kid().to_string(),
             sender_kid: metadata.sender_kid,
             sender_protected: metadata.sender_protected,
@@ -846,6 +873,9 @@ where
                 }
             }
         }
+        // Encrypted, it was to this agent's key. A bare signature says nothing of
+        // who it was handed to: only its `to` does (security review 2026-12, LIB-3).
+        let addressed_to_me = encrypted.is_some() || self.addressed_to_me(&message).await;
         let sender_kid = encrypted.as_ref().and_then(|m| m.sender_kid.clone());
         let sender_protected = encrypted.as_ref().is_some_and(|m| m.sender_protected);
         if let Some(sender_kid) = &sender_kid {
@@ -866,7 +896,8 @@ where
         Ok(UnpackResult {
             unpacked: serde_json::to_vec(&message)?,
             encrypted: encrypted.is_some(),
-            authenticated: sender_kid.is_some() || signer_kid.is_some(),
+            authenticated: sender_kid.is_some() || (signer_kid.is_some() && addressed_to_me),
+            addressed_to_me,
             recipient_kid: encrypted
                 .as_ref()
                 .map(|m| m.recip_key.kid().to_string())
@@ -880,7 +911,37 @@ where
             binaries,
         })
     }
+
+    /// Whether `message`'s `to` names a DID this agent holds a key-agreement
+    /// secret for. Looks at no more than [`MOST_TO_CHECKED`] of them: each is
+    /// resolved, and the message's signer chose them.
+    async fn addressed_to_me(&self, message: &Value) -> bool {
+        let Some(to) = message.get("to").and_then(Value::as_array) else {
+            return false;
+        };
+        for did in to.iter().filter_map(Value::as_str).take(MOST_TO_CHECKED) {
+            let Ok(doc) = self.resolver.resolve_and_parse(did_of(did)).await else {
+                continue;
+            };
+            for vm in doc.all_key_agreements() {
+                let kid = if vm.id.starts_with('#') {
+                    format!("{}{}", vm.controller, vm.id)
+                } else {
+                    vm.id.clone()
+                };
+                if self.secrets.get_secret_by_kid(&kid).await.is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
+
+/// The most of a bare signed message's `to` that
+/// [`DIDCommMessaging::unpack_verified`] resolves to find whether it is addressed
+/// to this agent.
+const MOST_TO_CHECKED: usize = 16;
 
 /// An unencrypted, unsigned message, as [`DIDCommMessaging::unpack`] returns it:
 /// nothing about who sent it is proved.
@@ -894,6 +955,7 @@ fn plaintext_result(
         unpacked: serde_json::to_vec(&message)?,
         encrypted: false,
         authenticated: false,
+        addressed_to_me: false,
         recipient_kid: String::new(),
         sender_kid: None,
         sender_protected: false,

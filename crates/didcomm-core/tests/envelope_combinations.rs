@@ -267,6 +267,43 @@ fn signed_plaintext_round_trips() {
                 Some(w.alice.signer_kid().as_str())
             );
             assert_eq!(result.message().unwrap()["from"], w.alice.did);
+            assert!(result.addressed_to_me);
+            assert_eq!(result.authenticated_as(), Some(w.alice.did));
+        });
+    }
+}
+
+/// Security review 2026-12, LIB-3: Alice's bare signed message to Bob, handed on
+/// to Carol (or a JWS Bob took out of its encryption), still verifies as Alice's,
+/// but isn't reported to Carol as sent to her: not `authenticated`, no
+/// `authenticated_as`. Nor is one with no `to` at all.
+#[test]
+fn a_bare_signed_message_to_someone_else_is_not_authenticated() {
+    for (accept, encoding) in PROFILES {
+        let w = World::new(accept, encoding);
+        let alice = w.alice_dmp();
+        let carol = dmp_for(&w.docs, &[&w.carol]);
+        pollster::block_on(async {
+            let to_bob = alice
+                .pack_signed_unencrypted(&hello(), w.bob.did, &w.alice.signing_key(), encoding)
+                .await
+                .unwrap();
+            let mut no_to = hello();
+            no_to["id"] = json!("2");
+            no_to["from"] = json!(w.alice.did);
+            let no_to = w
+                .sign(&didcomm_core::plaintext::encode(&no_to, encoding).unwrap())
+                .await;
+            for packed in [to_bob, no_to] {
+                let result = carol.unpack_verified(&packed).await.unwrap();
+                says_hello(&result);
+                assert_eq!(
+                    result.signer_kid.as_deref(),
+                    Some(w.alice.signer_kid().as_str())
+                );
+                assert!(!result.encrypted && !result.addressed_to_me && !result.authenticated);
+                assert_eq!(result.authenticated_as(), None);
+            }
         });
     }
 }

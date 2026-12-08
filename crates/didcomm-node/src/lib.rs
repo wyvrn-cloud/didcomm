@@ -156,6 +156,12 @@ pub struct UnpackResult {
     pub message: serde_json::Value,
     pub encrypted: bool,
     pub authenticated: bool,
+    /// It came encrypted to this agent, or is a bare signed message whose `to`
+    /// names one of its DIDs. A bare signed message to someone else is `false`,
+    /// not `authenticated` and has no `authenticatedAs`, though `signerKid`
+    /// verified (security review 2026-12, LIB-3).
+    #[napi(js_name = "addressedToMe")]
+    pub addressed_to_me: bool,
     #[napi(js_name = "recipientKid")]
     pub recipient_kid: String,
     #[napi(js_name = "senderKid")]
@@ -168,7 +174,8 @@ pub struct UnpackResult {
     #[napi(js_name = "signerKid")]
     pub signer_kid: Option<String>,
     /// The one DID it proves it is from: the authcrypt sender's, else the
-    /// signer's. What to act on, rather than `authenticated` alone.
+    /// signer's of a message addressed to this agent. What to act on, rather than
+    /// `authenticated` alone.
     #[napi(js_name = "authenticatedAs")]
     pub authenticated_as: Option<String>,
     /// More than 300 s past its `expires_time`. Returned all the same (DIDComm v2.1:
@@ -352,12 +359,9 @@ impl DidcommMessaging {
             message,
             encrypted: result.encrypted,
             authenticated: result.authenticated,
+            addressed_to_me: result.addressed_to_me,
+            authenticated_as: result.authenticated_as().map(str::to_string),
             recipient_kid: result.recipient_kid,
-            authenticated_as: result
-                .sender_kid
-                .as_deref()
-                .or(result.signer_kid.as_deref())
-                .map(|kid| kid.split('#').next().unwrap_or(kid).to_string()),
             sender_kid: result.sender_kid,
             sender_protected: result.sender_protected,
             signer_kid: result.signer_kid,

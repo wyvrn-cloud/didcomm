@@ -151,6 +151,12 @@ pub struct UnpackResult {
     encrypted: bool,
     #[pyo3(get)]
     authenticated: bool,
+    /// It came encrypted to this agent, or is a bare signed message whose `to`
+    /// names one of its DIDs. A bare signed message to someone else is `False`,
+    /// not `authenticated` and has no `authenticated_as`, though `signer_kid`
+    /// verified (security review 2026-12, LIB-3).
+    #[pyo3(get)]
+    addressed_to_me: bool,
     #[pyo3(get)]
     recipient_kid: String,
     #[pyo3(get)]
@@ -163,7 +169,8 @@ pub struct UnpackResult {
     #[pyo3(get)]
     signer_kid: Option<String>,
     /// The one DID it proves it is from: the authcrypt sender's, else the
-    /// signer's. What to act on, rather than `authenticated` alone.
+    /// signer's of a message addressed to this agent. What to act on, rather than
+    /// `authenticated` alone.
     #[pyo3(get)]
     authenticated_as: Option<String>,
     /// More than 300 s past its `expires_time`. Returned all the same (DIDComm v2.1:
@@ -368,12 +375,9 @@ impl DidcommMessaging {
                         message,
                         encrypted: result.encrypted,
                         authenticated: result.authenticated,
+                        addressed_to_me: result.addressed_to_me,
+                        authenticated_as: result.authenticated_as().map(str::to_string),
                         recipient_kid: result.recipient_kid,
-                        authenticated_as: result
-                            .sender_kid
-                            .as_deref()
-                            .or(result.signer_kid.as_deref())
-                            .map(|kid| kid.split('#').next().unwrap_or(kid).to_string()),
                         sender_kid: result.sender_kid,
                         sender_protected: result.sender_protected,
                         signer_kid: result.signer_kid,

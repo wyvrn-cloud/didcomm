@@ -87,11 +87,16 @@ pub struct Connection {
 }
 
 /// Everything [`Agent`] keeps about connections: the connections, and the ids of the
-/// invitations it created (which stay usable for any number of requests).
+/// invitations it created (which stay usable for any number of requests, unless
+/// also listed in `single_use`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionBook {
     pub connections: Vec<Connection>,
     pub invitations: Vec<String>,
+    /// Invitations ([`Agent::create_single_use_invitation`]) that are retired by the
+    /// first request accepted through them. Absent in a book kept before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_use: Vec<String>,
 }
 
 impl Agent {
@@ -276,6 +281,18 @@ impl Agent {
     /// address peers can send to ([`v1_reachable`](Self::v1_reachable)). Any number
     /// of peers can accept it.
     pub fn create_invitation(&self, label: &str) -> Result<Value, AgentError> {
+        self.make_invitation(label, false)
+    }
+
+    /// As [`create_invitation`](Self::create_invitation), but good for one
+    /// connection: the first request accepted through it retires it, and any later
+    /// one is answered `request_not_accepted`, so a copy of it (a QR code someone
+    /// photographed) connects nobody else.
+    pub fn create_single_use_invitation(&self, label: &str) -> Result<Value, AgentError> {
+        self.make_invitation(label, true)
+    }
+
+    fn make_invitation(&self, label: &str, single_use: bool) -> Result<Value, AgentError> {
         if !self.v1_reachable() {
             return Err(AgentError::NotReachable);
         }
@@ -300,11 +317,11 @@ impl Agent {
                 "serviceEndpoint": service.endpoint,
             }],
         });
-        self.connections
-            .write()
-            .expect("connections lock poisoned")
-            .invitations
-            .push(id);
+        let mut book = self.connections.write().expect("connections lock poisoned");
+        book.invitations.push(id.clone());
+        if single_use {
+            book.single_use.push(id);
+        }
         Ok(invitation)
     }
 
@@ -634,6 +651,25 @@ impl Agent {
             }
         };
         let their_service = self.v1_service_of_doc(&doc).await?;
+
+        // A single-use invitation is spent by the request it accepts. Checked and
+        // retired under one lock, so two requests at once can't both have it.
+        {
+            let mut book = self.connections.write().expect("connections lock poisoned");
+            if book.single_use.contains(&pthid) {
+                if !book.invitations.contains(&pthid) {
+                    return Ok(Some(problem(
+                        protocol,
+                        thid,
+                        &pthid,
+                        "request_not_accepted",
+                        "No such invitation",
+                    )));
+                }
+                book.invitations.retain(|id| id != &pthid);
+                book.single_use.retain(|id| id != &pthid);
+            }
+        }
 
         let my_did = self.v1_did();
         let mut response = json!({

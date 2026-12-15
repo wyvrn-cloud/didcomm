@@ -11,8 +11,8 @@ use base64::Engine as _;
 use didcomm_agent::connections::{DIDEXCHANGE_1_0, DIDEXCHANGE_1_1};
 use didcomm_agent::v1::{normalize_type, TRUST_PING_V1_PING, TRUST_PING_V1_RESPONSE};
 use didcomm_agent::{
-    Agent, AgentError, ConnectionRole, ConnectionState, DidcommVersion, Features, Identity,
-    Received,
+    Agent, AgentError, ConnectionBook, ConnectionRole, ConnectionState, DidcommVersion, Features,
+    Identity, Received,
 };
 use serde_json::{json, Value};
 
@@ -353,6 +353,51 @@ async fn a_request_for_an_unknown_invitation_is_refused() {
     }
     assert!(alice.connections().is_empty());
     assert!(bob.connections().is_empty());
+}
+
+#[tokio::test]
+async fn a_single_use_invitation_connects_one_peer_and_then_nobody() {
+    let bob = start_bob().await;
+    let invitation = bob.create_single_use_invitation("Bob").unwrap();
+    // Kept with the connections, so it survives a restart as unspent.
+    assert_eq!(bob.export_connections().single_use.len(), 1);
+
+    let (alice, carol) = (alice(), alice());
+    let connection = alice.accept_invitation(&invitation, "Alice").await.unwrap();
+    assert_eq!(connection.state, ConnectionState::Completed);
+
+    // Spent: the same invitation, from anyone, is refused.
+    match carol
+        .accept_invitation(&invitation, "Carol")
+        .await
+        .unwrap_err()
+    {
+        AgentError::Problem { code, .. } => assert_eq!(code, "request_not_accepted"),
+        other => panic!("expected a problem report, got {other:?}"),
+    }
+    assert!(carol.connections().is_empty());
+    assert_eq!(bob.connections().len(), 1);
+    let book = bob.export_connections();
+    assert!(book.invitations.is_empty() && book.single_use.is_empty());
+
+    // An ordinary invitation still connects any number.
+    let open = bob.create_invitation("Bob").unwrap();
+    alice.accept_invitation(&open, "Alice").await.unwrap();
+    carol.accept_invitation(&open, "Carol").await.unwrap();
+    assert_eq!(bob.connections().len(), 3);
+}
+
+#[test]
+fn a_connection_book_kept_before_single_use_invitations_still_reads() {
+    let book: ConnectionBook =
+        serde_json::from_value(json!({"connections": [], "invitations": ["a"]})).unwrap();
+    assert_eq!(book.invitations, ["a"]);
+    assert!(book.single_use.is_empty());
+    // And one with none spends no bytes on them.
+    assert!(serde_json::to_value(&book)
+        .unwrap()
+        .get("single_use")
+        .is_none());
 }
 
 #[tokio::test]

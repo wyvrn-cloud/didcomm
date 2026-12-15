@@ -14,6 +14,7 @@ const BASICMESSAGE: &str = "https://didcomm.org/basicmessage/2.0/message";
 
 /// Bind a localhost port first, so the server's DID can name its own endpoint.
 async fn listener() -> (tokio::net::TcpListener, String) {
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     (listener, endpoint)

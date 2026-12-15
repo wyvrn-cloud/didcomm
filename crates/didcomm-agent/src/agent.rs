@@ -1,6 +1,7 @@
 //! [`Agent`]: one identity's `DIDCommMessaging`, plus an HTTP client to deliver what
 //! it packs.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 use didcomm_core::messaging::MessagingError;
@@ -95,6 +96,9 @@ pub enum AgentError {
     VersionMismatch(String, DidcommVersion, DidcommVersion),
     #[error("{uri} answered with more than {limit} bytes")]
     TooLarge { uri: String, limit: usize },
+    /// The endpoint is at an address that isn't public (see [`allow_private_hosts`]).
+    #[error("{uri} is not posted to: {why}")]
+    NotPublic { uri: String, why: String },
 }
 
 impl AgentError {
@@ -316,8 +320,13 @@ pub struct Agent {
     dmp: DefaultDIDCommMessaging,
     v1: V1Messaging,
     http: reqwest::Client,
-    /// What packed messages are POSTed with: [`redirect_policy`]'s rules.
+    /// What packed messages are POSTed with: [`redirect_policy`]'s rules, and only
+    /// to public addresses (security review 2026-12, LIB-4), unless the caller gave
+    /// a client of its own ([`with_http_client`](Self::with_http_client)).
     post_http: reqwest::Client,
+    /// The default POST client without the address guard, used once
+    /// [`allow_private_hosts`] is called; `None` with a caller's own client.
+    post_http_private: Option<reqwest::Client>,
     features: Features,
     /// The most of a body read as a reply on the connection: [`MAX_REPLY_BODY_BYTES`]
     /// unless [`with_max_reply_bytes`](Self::with_max_reply_bytes) says otherwise.
@@ -394,7 +403,8 @@ impl Agent {
             dmp,
             v1: V1DIDCommMessaging::new(v1_secrets, default_resolver()),
             http: default_http_client(),
-            post_http: default_post_client(),
+            post_http: default_post_client(true),
+            post_http_private: Some(default_post_client(false)),
             features: Features::standard(),
             max_reply_bytes: MAX_REPLY_BODY_BYTES,
             accept: None,
@@ -418,12 +428,15 @@ impl Agent {
     }
 
     /// Use `http` for everything this agent sends, instead of the default clients
-    /// (whose requests time out after [`DEFAULT_TIMEOUT`], and whose POSTs follow
-    /// redirects only as [`redirect_policy`] says). Its own redirect policy then
+    /// (whose requests time out after [`DEFAULT_TIMEOUT`], whose POSTs follow
+    /// redirects only as [`redirect_policy`] says, and go only to public addresses
+    /// unless [`allow_private_hosts`] is called). Its own redirect policy then
     /// applies to POSTs too: build it with `.redirect(didcomm_agent::redirect_policy())`
-    /// to keep DIDComm's.
+    /// to keep DIDComm's. Where it may connect is its own to say too: the agent
+    /// checks no address for it.
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.post_http = http.clone();
+        self.post_http_private = None;
         self.http = http;
         self
     }
@@ -605,11 +618,12 @@ impl Agent {
     }
 
     /// POST a packed message; unpack what comes back on the connection, if anything
-    /// and if `read_back` asks for it. Redirects are [`redirect_policy`]'s; an error
-    /// body, or one that isn't a DIDComm message, is read no further than
-    /// [`MAX_ERROR_BODY_BYTES`], and a reply no further than [`max_reply_bytes`](Self::max_reply_bytes):
-    /// past it the send fails ([`AgentError::TooLarge`]) rather than read on (security
-    /// review WYV-93).
+    /// and if `read_back` asks for it. Only to a public address unless
+    /// [`allow_private_hosts`] is called (LIB-4). Redirects are [`redirect_policy`]'s;
+    /// an error body, or one that isn't a DIDComm message, is shown no further than
+    /// [`MAX_SHOWN_ERROR_BYTES`], and a reply read no further than
+    /// [`max_reply_bytes`](Self::max_reply_bytes): past it the send fails
+    /// ([`AgentError::TooLarge`]) rather than read on (security review WYV-93).
     pub(crate) async fn post(
         &self,
         uri: &str,
@@ -633,8 +647,20 @@ impl Agent {
         read_back: ReadBack,
     ) -> Result<Option<(Received, Binaries)>, AgentError> {
         let uri = uri.to_string();
-        let mut response = self
-            .post_http
+        let client = match &self.post_http_private {
+            // The caller's own client: where it connects is its own to say.
+            None => &self.post_http,
+            Some(private) if private_hosts_allowed() => private,
+            Some(_) => {
+                // The guarded client's DNS resolver keeps a name's public addresses
+                // only; an address written in the URL is never asked of it.
+                if let Some(why) = private_address_in(&uri) {
+                    return Err(AgentError::NotPublic { uri, why });
+                }
+                &self.post_http
+            }
+        };
+        let mut response = client
             .post(&uri)
             .header("content-type", content_type)
             .body(packed)
@@ -642,7 +668,7 @@ impl Agent {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let body = read_at_most(&mut response, MAX_ERROR_BODY_BYTES).await?;
+            let body = read_at_most(&mut response, MAX_SHOWN_ERROR_BYTES).await?;
             return Err(AgentError::HttpStatus {
                 uri,
                 status: status.as_u16(),
@@ -670,8 +696,10 @@ impl Agent {
             return Ok(None);
         }
         if !looks_packed(&body) {
-            let shown = shown(&body[..body.len().min(MAX_ERROR_BODY_BYTES)]);
-            return Err(AgentError::NotDidcomm { uri, body: shown });
+            return Err(AgentError::NotDidcomm {
+                uri,
+                body: shown(&body),
+            });
         }
         if read_back == ReadBack::ReplyKeepingBinaries {
             return Ok(Some(self.receive_keeping_binaries(&body).await?));
@@ -946,17 +974,71 @@ fn default_http_client() -> reqwest::Client {
         .expect("a reqwest client with a timeout and a redirect policy always builds")
 }
 
-fn default_post_client() -> reqwest::Client {
-    reqwest::Client::builder()
+/// The client packed messages are POSTed with. `guarded`: it connects only to a
+/// name's public addresses (didcomm-resolver-web's resolver, as a did:web is
+/// fetched), uses no proxy (which would resolve the name itself, past the guard),
+/// and follows a redirect only to a public address. A peer's DID document names
+/// where its messages go, and a server answers strangers: without the guard, a
+/// stranger's `serviceEndpoint` of `http://127.0.0.1:2019/` had the server POST
+/// to its own admin interface (security review 2026-12, LIB-4).
+fn default_post_client(guarded: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
         .timeout(DEFAULT_TIMEOUT)
-        .redirect(redirect_policy())
+        .redirect(post_redirect_policy(guarded));
+    let builder = if guarded {
+        builder
+            .no_proxy()
+            .dns_resolver(didcomm_resolver_web::public_dns_resolver())
+    } else {
+        builder
+    };
+    builder
         .build()
         .expect("a reqwest client with a timeout and a redirect policy always builds")
 }
 
+/// Whether this process POSTs to private addresses (see [`allow_private_hosts`]).
+static PRIVATE_HOSTS: AtomicBool = AtomicBool::new(false);
+
+/// For tests and local development only: from now on every [`Agent`] in this
+/// process POSTs to loopback and private-network addresses too, as
+/// `didcomm_resolver_web::allow_private_hosts` lets did:web be fetched from them.
+/// By default a packed message goes only to a public address (security review
+/// 2026-12, LIB-4): the endpoint comes from the recipient's DID document, which
+/// whoever hands over the DID writes. A mediator or peer on the local network
+/// needs this, or a client of the caller's own ([`Agent::with_http_client`]).
+///
+/// A call in code, never a setting: nothing a deployment is configured with can
+/// turn it on.
+pub fn allow_private_hosts() {
+    PRIVATE_HOSTS.store(true, Ordering::Relaxed);
+}
+
+fn private_hosts_allowed() -> bool {
+    PRIVATE_HOSTS.load(Ordering::Relaxed)
+}
+
+/// Why `uri` isn't posted to, if its host is an IP address that isn't public
+/// (a name is checked by the guarded client's resolver as it connects).
+fn private_address_in(uri: &str) -> Option<String> {
+    let url = reqwest::Url::parse(uri).ok()?;
+    let host = url.host_str()?;
+    let ip: std::net::IpAddr = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()?;
+    (!didcomm_resolver_web::is_public(ip)).then(|| format!("{ip} is not a public address"))
+}
+
 /// The most of a response body read into an error ([`AgentError::HttpStatus`],
-/// [`AgentError::NotDidcomm`]), and of the body answering a reply's own POST
-/// ([`Agent::respond`]), which is let go (security review WYV-15).
+/// [`AgentError::NotDidcomm`]): enough to say what went wrong, and too little to
+/// carry much of whatever answered back to whoever reads the error (security
+/// review 2026-12, LIB-4). Keep it out of anything sent to a peer all the same.
+pub const MAX_SHOWN_ERROR_BYTES: usize = 512;
+
+/// The most of the body answering a reply's own POST ([`Agent::respond`]) read
+/// before it is let go (security review WYV-15).
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// The most of a body read as a reply on the connection (`return_route`) by default
@@ -986,10 +1068,22 @@ pub const MAX_REDIRECTS: usize = 3;
 /// Permanent endpoint relocation should be managed with a DID Document update." So:
 /// 307 only (a 301/302/303/308 is not followed, and its status is the answer), at most
 /// [`MAX_REDIRECTS`] hops, and each hop's target checked as the endpoint itself is:
-/// `http` or `https`, and never from `https` down to `http`. (Which addresses may be
-/// posted to at all is the deferred outbound policy's, WYV-15.)
+/// `http` or `https`, and never from `https` down to `http`. The agent's own client
+/// also follows one only to a public address ([`allow_private_hosts`]).
 pub fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+    post_redirect_policy(false)
+}
+
+/// [`redirect_policy`]; `guarded`, not to an IP address that isn't public either
+/// (a name is the guarded resolver's to check), unless [`allow_private_hosts`] is
+/// called.
+fn post_redirect_policy(guarded: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if guarded && !private_hosts_allowed() {
+            if let Some(why) = private_address_in(attempt.url().as_str()) {
+                return attempt.error(format!("a redirect refused: {why}"));
+            }
+        }
         if attempt.status().as_u16() != 307 {
             return attempt.stop();
         }
@@ -1085,9 +1179,9 @@ async fn read_at_most(
     Ok(body)
 }
 
-/// A body as text for an error.
+/// A body as text for an error, no more than [`MAX_SHOWN_ERROR_BYTES`] of it.
 fn shown(body: &[u8]) -> String {
-    String::from_utf8_lossy(body).into_owned()
+    String::from_utf8_lossy(&body[..body.len().min(MAX_SHOWN_ERROR_BYTES)]).into_owned()
 }
 
 /// Whether an HTTP body is a packed (encrypted) message rather than, say, an error

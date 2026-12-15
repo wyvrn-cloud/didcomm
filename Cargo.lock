@@ -1330,6 +1330,7 @@ dependencies = [
  "didcomm-multiformats",
  "didcomm-quickstart",
  "didcomm-resolver-peer",
+ "didcomm-resolver-web",
  "didcomm-v1",
  "futures-util",
  "reqwest",

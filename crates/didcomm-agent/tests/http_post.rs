@@ -1,6 +1,6 @@
 //! The agent's POSTs (security review WYV-15): redirects followed as DIDComm v2.1's
 //! HTTPS transport says (307 only, a few hops, never https to http), and no more
-//! of a response body read into an error than `MAX_ERROR_BODY_BYTES`; a success
+//! of a response body read into an error than `MAX_SHOWN_ERROR_BYTES` (LIB-4); a success
 //! body read only when a return route was asked for, and no further than
 //! `MAX_REPLY_BODY_BYTES` (WYV-93); an invitation fetched from a URL no larger than
 //! `MAX_INVITATION_BYTES`.
@@ -16,8 +16,8 @@ use axum::{
     Router,
 };
 use didcomm_agent::{
-    features, Agent, AgentError, Identity, MAX_ERROR_BODY_BYTES, MAX_INVITATION_BYTES,
-    MAX_REPLY_BODY_BYTES,
+    features, Agent, AgentError, Identity, MAX_INVITATION_BYTES, MAX_REPLY_BODY_BYTES,
+    MAX_SHOWN_ERROR_BYTES,
 };
 use serde_json::json;
 
@@ -40,6 +40,7 @@ async fn answer(State(bob): State<Arc<Agent>>, body: Bytes) -> Response {
 
 /// Bob, at `http://<addr>/<path>`, where the routes below answer.
 async fn bob_at(path: &str) -> Arc<Agent> {
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let bob = Arc::new(
@@ -78,6 +79,10 @@ async fn bob_at(path: &str) -> Arc<Agent> {
         .route(
             "/huge-error",
             post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "x".repeat(1024 * 1024)) }),
+        )
+        .route(
+            "/not-didcomm",
+            post(|| async { format!("{{\"page\": \"{}\"}}", "x".repeat(1024 * 1024)) }),
         )
         .route("/endless", post(|| async { endless() }))
         .route("/big", post(answer_big))
@@ -162,8 +167,22 @@ async fn an_error_body_is_read_no_further_than_the_cap() {
     match alice().send(&bob.did(), &ping()).await {
         Err(AgentError::HttpStatus {
             status: 500, body, ..
-        }) => assert_eq!(body.len(), MAX_ERROR_BODY_BYTES),
+        }) => assert_eq!(body.len(), MAX_SHOWN_ERROR_BYTES),
         other => panic!("expected a 500: {other:?}"),
+    }
+}
+
+/// What answers in place of a DIDComm reply is shown no further than the cap
+/// either (LIB-4): an admin page's answer, say, stays out of the error.
+#[tokio::test]
+async fn a_body_that_is_not_didcomm_is_shown_no_further_than_the_cap() {
+    let bob = bob_at("not-didcomm").await;
+    match alice().request(&bob.did(), &ping()).await {
+        Err(AgentError::NotDidcomm { body, .. }) => {
+            assert_eq!(body.len(), MAX_SHOWN_ERROR_BYTES);
+            assert!(body.starts_with("{\"page\": \"xxx"));
+        }
+        other => panic!("expected something not DIDComm: {other:?}"),
     }
 }
 
@@ -230,6 +249,7 @@ async fn a_reply_is_read_back_only_when_a_return_route_was_asked_for() {
 async fn an_invitation_url_is_followed_and_its_body_capped() {
     use axum::routing::get;
     let invitation = json!({"@type": "https://didcomm.org/out-of-band/1.1/invitation", "@id": "i1", "services": []});
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let shown = invitation.clone();

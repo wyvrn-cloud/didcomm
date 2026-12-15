@@ -78,6 +78,12 @@ pub struct PackedMessageMetadata<K> {
     /// authcrypt layer of anoncrypt(authcrypt(plaintext)) (DIDComm v2.1, "Protecting
     /// the Sender Identity"), whose `skid`/`apu` only the recipient could read.
     pub sender_protected: bool,
+    /// The authcrypt sender's verification method the message was opened with: the
+    /// one `sender_kid` names, listed in its DID's `keyAgreement` under that very id.
+    /// The key its sender holds the secret of, for a caller that matches the sender
+    /// by key (a service's named public address, say) and so must use the key that
+    /// decrypted, not one looked up again. `None` for anoncrypt.
+    pub sender_vm: Option<VerificationMethod>,
 }
 
 /// Packs and unpacks DIDComm v2 messages, generic over a [`CryptoService`] backend and
@@ -155,6 +161,7 @@ impl PackagingService {
             recip_key,
             sender_kid,
             sender_protected: false,
+            sender_vm: None,
         })
     }
 
@@ -256,26 +263,27 @@ impl PackagingService {
         // The sender's key must be one its DID lists for key agreement (security
         // review WYV-59): a key it lists only for signing, say, is not one it
         // encrypts with, and taking it would let any listed key authenticate.
-        // Compared by fragment: both come from the one document, and a DID can be
-        // named in more than one form (a did:peer:4 short or long).
-        let sender_did = sender_kid.split('#').next().unwrap_or(&sender_kid);
-        let fragment = |id: &str| {
-            id.rsplit_once('#')
-                .map(|(_, f)| f.to_string())
-                .unwrap_or_else(|| id.to_string())
-        };
+        // Compared by absolute id (a did:peer:4's long and short forms being the
+        // one DID), never by fragment alone: a document may list another DID's
+        // `#key-1` for key agreement beside a `#key-1` of its own, and the key
+        // taken must be the one listed (security review 2026-12, SVC-1). Every
+        // entry listed under that id must be that very key, too.
+        let sender_did = did_of(&sender_kid);
         let document = resolver.resolve_and_parse(sender_did).await?;
-        if !document
+        let listed: Vec<VerificationMethod> = document
             .all_key_agreements()
-            .iter()
-            .any(|vm| fragment(&vm.id) == fragment(&sender_vm.id))
-        {
+            .into_iter()
+            .filter(|vm| document.same_id(&vm.id, &sender_vm.id))
+            .collect();
+        if listed.is_empty() || !listed.iter().all(|vm| same_key(vm, &sender_vm)) {
             return Err(PackagingError::SenderKeyNotKeyAgreement(sender_kid));
         }
         let sender_key = crypto.verification_method_to_public_key(&sender_vm)?;
         let plaintext = crypto
             .ecdh_1pu_decrypt(enc_message, &metadata.recip_key, &sender_key)
             .await?;
+        let mut metadata = metadata;
+        metadata.sender_vm = Some(sender_vm);
         Ok((plaintext, metadata))
     }
 
@@ -299,18 +307,14 @@ impl PackagingService {
             // Only a key its DID agrees keys with: one the document lists for
             // signing, or under no relationship at all (DID Core 1.0 §5.3: then
             // usable for none), is not one to encrypt to.
-            let did = kid_or_did.split('#').next().unwrap_or(kid_or_did);
-            let fragment = |id: &str| {
-                id.rsplit_once('#')
-                    .map(|(_, f)| f.to_string())
-                    .unwrap_or_else(|| id.to_string())
-            };
-            let doc = resolver.resolve_and_parse(did).await?;
-            if !doc
+            // By absolute id, as an authcrypt sender's key is (see `unpack_layer`).
+            let doc = resolver.resolve_and_parse(did_of(kid_or_did)).await?;
+            let listed: Vec<VerificationMethod> = doc
                 .all_key_agreements()
-                .iter()
-                .any(|agreed| fragment(&agreed.id) == fragment(&vm.id))
-            {
+                .into_iter()
+                .filter(|agreed| doc.same_id(&agreed.id, &vm.id))
+                .collect();
+            if listed.is_empty() || !listed.iter().all(|agreed| same_key(agreed, &vm)) {
                 return Err(PackagingError::NoKeyAgreement);
             }
             return Ok(vec![crypto.verification_method_to_public_key(&vm)?]);
@@ -416,6 +420,14 @@ impl PackagingService {
 
 fn did_of(kid: &str) -> &str {
     kid.split('#').next().unwrap_or(kid)
+}
+
+/// Whether two verification methods carry the same public key.
+fn same_key(a: &VerificationMethod, b: &VerificationMethod) -> bool {
+    a.type_ == b.type_
+        && a.public_key_multibase == b.public_key_multibase
+        && a.public_key_base58 == b.public_key_base58
+        && a.public_key_jwk == b.public_key_jwk
 }
 
 fn absolute_vm_id(vm: &VerificationMethod) -> String {

@@ -265,6 +265,9 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+    // An interop harness: its peers and mediator are containers on a private
+    // network, which the agent doesn't POST to by default (LIB-4).
+    didcomm_agent::allow_private_hosts();
 
     let port: u16 = env::var("PORT")
         .ok()

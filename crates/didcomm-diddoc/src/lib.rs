@@ -295,6 +295,41 @@ impl DidDocument {
         };
         candidate_absolute == target_absolute
     }
+
+    /// `id` (a verification method's or service's, or a DID URL) as an absolute DID
+    /// URL: a bare fragment (`#key-1`) is this document's own.
+    pub fn absolute_id(&self, id: &str) -> String {
+        if id.starts_with('#') {
+            format!("{}{id}", self.id)
+        } else {
+            id.to_string()
+        }
+    }
+
+    /// Whether `a` and `b` name the same verification method or service of this
+    /// document: equal as absolute DID URLs ([`Self::absolute_id`]), a
+    /// `did:peer:4`'s long form taken as its short form (the one DID, named either
+    /// way). Not by fragment alone: `did:web:a.example#key-1` is not
+    /// `did:web:b.example#key-1`, though a document may list both.
+    pub fn same_id(&self, a: &str, b: &str) -> bool {
+        short_peer4(&self.absolute_id(a)) == short_peer4(&self.absolute_id(b))
+    }
+}
+
+/// A DID URL with a long-form `did:peer:4` (`did:peer:4<hash>:<document>`) written
+/// in its short form (`did:peer:4<hash>`); anything else as it is.
+fn short_peer4(did_url: &str) -> std::borrow::Cow<'_, str> {
+    let (did, rest) = match did_url.find(['#', '?', '/']) {
+        Some(at) => did_url.split_at(at),
+        None => (did_url, ""),
+    };
+    match did
+        .strip_prefix("did:peer:4")
+        .and_then(|tail| tail.split_once(':'))
+    {
+        Some((hash, _document)) => format!("did:peer:4{hash}{rest}").into(),
+        None => did_url.into(),
+    }
 }
 
 #[cfg(test)]
@@ -484,5 +519,25 @@ mod tests {
         // misidentified as a (malformed) v1 one.
         let v2_doc = sample_doc();
         assert!(v2_doc.service[0].didcomm_v1_endpoint().is_none());
+    }
+
+    #[test]
+    fn ids_are_the_same_only_as_absolute_ids() {
+        let doc = sample_doc();
+        assert!(doc.same_id("#key-1", "did:example:abc#key-1"));
+        assert!(doc.same_id("did:example:abc#key-1", "did:example:abc#key-1"));
+        // The same fragment of another DID is another key.
+        assert!(!doc.same_id("#key-1", "did:example:decoy#key-1"));
+        assert!(!doc.same_id("did:example:abc#key-1", "did:example:abc#key-2"));
+    }
+
+    #[test]
+    fn a_did_peer_4_is_the_same_in_its_long_and_short_forms() {
+        let doc = DidDocument::deserialize(json!({"id": "did:peer:4zQmHash:z2Doc"})).unwrap();
+        assert!(doc.same_id("#key-1", "did:peer:4zQmHash#key-1"));
+        assert!(doc.same_id("did:peer:4zQmHash:z2Doc#key-1", "did:peer:4zQmHash#key-1"));
+        assert!(!doc.same_id("#key-1", "did:peer:4zQmOther#key-1"));
+        assert!(!doc.same_id("#key-1", "did:peer:4zQmOther:z2Doc#key-1"));
+        assert!(!doc.same_id("#key-1", "did:peer:4zQmHash#key-2"));
     }
 }

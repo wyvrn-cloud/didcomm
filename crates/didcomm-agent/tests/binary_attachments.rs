@@ -42,6 +42,7 @@ async fn answer(State(server): State<Arc<Server>>, body: Bytes) -> impl IntoResp
 }
 
 async fn server() -> Arc<Server> {
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/inbox", listener.local_addr().unwrap());
     let server = Arc::new(Server {

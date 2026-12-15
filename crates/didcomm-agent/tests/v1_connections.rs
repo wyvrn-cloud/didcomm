@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 const BASICMESSAGE_V1: &str = "https://didcomm.org/basicmessage/1.0/message";
 
 async fn listener() -> (tokio::net::TcpListener, String) {
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
     (listener, endpoint)
@@ -184,6 +185,82 @@ async fn a_v1_message_to_a_connections_key_from_another_key_is_not_from_its_peer
         didcomm_v1::pack_message(&[to], Some(bob.identity().verification_key()), &bytes).unwrap();
     let received = alice.receive(genuine.as_bytes()).await.unwrap();
     assert_eq!(received.sender.as_deref(), Some(bob.v1_did().as_str()));
+}
+
+/// Mallory: a v1 agent whose DID Exchange 1.0 `response` names `claimed` as its DID,
+/// with its own document attached (security review 2026-12 (re-review), ID-R1).
+async fn start_mallory(claimed: String) -> Arc<Agent> {
+    let (listener, endpoint) = listener().await;
+    let mallory = Arc::new(
+        Agent::with_endpoint(Identity::generate().unwrap(), &endpoint)
+            .unwrap()
+            .with_features(Features::standard().with_v1()),
+    );
+    let lying = move |State(mallory): State<Arc<Agent>>, body: Bytes| {
+        let claimed = claimed.clone();
+        async move {
+            let received = mallory.receive(&body).await.map_err(bad)?;
+            let Some(mut response) = react(&mallory, &received).await.map_err(bad)? else {
+                return Ok::<_, (StatusCode, String)>(Vec::new());
+            };
+            if normalize_type(received.message_type()).ends_with("/request") {
+                let mut own = didcomm_resolver_peer::peer2::resolve(&mallory.v1_did()).unwrap();
+                own["id"] = json!(claimed);
+                response["did"] = json!(claimed);
+                response["did_doc~attach"] = json!({
+                    "@id": "doc",
+                    "mime-type": "application/json",
+                    "data": {"base64": base64::engine::general_purpose::STANDARD.encode(own.to_string())},
+                });
+            }
+            Ok(mallory
+                .respond(&received, &response)
+                .await
+                .map_err(bad)?
+                .unwrap_or_default())
+        }
+    };
+    let app = Router::new()
+        .route("/", post(lying))
+        .with_state(mallory.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    mallory
+}
+
+#[tokio::test]
+async fn a_peer_naming_a_did_whose_keys_it_does_not_hold_is_not_connected() {
+    // Bob's DID is anyone's to know; Mallory names it as hers, with her own
+    // document (her endpoint and key) attached.
+    let bob = start_bob().await;
+    let mallory = start_mallory(bob.v1_did()).await;
+    let alice = alice();
+    let mut invitation = mallory.create_invitation("Bob").unwrap();
+    invitation["handshake_protocols"] = json!([DIDEXCHANGE_1_0]);
+
+    let refused = alice
+        .accept_invitation(&invitation, "Alice")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, AgentError::Connection(why) if why.contains("not proven")),
+        "{refused:?}"
+    );
+    assert!(alice.connections().is_empty());
+    assert!(alice.connection(&bob.v1_did()).is_none());
+
+    // A DID of no method this library resolves is the connection's own name for
+    // the peer: kept, with the document that came with it.
+    let sov = "did:sov:WgWxqztrNooG92RXvxSTWv".to_string();
+    let mallory = start_mallory(sov.clone()).await;
+    let mut invitation = mallory.create_invitation("Mallory").unwrap();
+    invitation["handshake_protocols"] = json!([DIDEXCHANGE_1_0]);
+    let connection = alice.accept_invitation(&invitation, "Alice").await.unwrap();
+    assert_eq!(connection.state, ConnectionState::Completed);
+    assert_eq!(connection.their_did.as_deref(), Some(sov.as_str()));
+    assert_eq!(
+        connection.their_service.as_ref().unwrap(),
+        &mallory.v1_service()
+    );
 }
 
 #[tokio::test]

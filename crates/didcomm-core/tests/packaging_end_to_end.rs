@@ -279,3 +279,149 @@ fn a_recipient_kid_its_document_binds_to_no_relationship_is_not_encrypted_to() {
             .is_err());
     });
 }
+
+/// Security review 2026-12, SVC-1: a sender's document listing, for key agreement,
+/// another DID's `#key-1` (holding someone else's key) beside a `#key-1` of its own.
+/// Matched by fragment, its own `#key-1` passed as listed; it is matched by
+/// absolute id now, so a message authcrypted with it isn't opened.
+#[test]
+fn a_sender_key_listed_only_under_another_dids_id_does_not_authenticate() {
+    let recipient_key = X25519KeyPair::random().unwrap();
+    let recipient_pub = recipient_key.with_public_bytes(<[u8]>::to_vec);
+    let recipient_did = "did:example:recipient";
+    let victim_pub = X25519KeyPair::random()
+        .unwrap()
+        .with_public_bytes(<[u8]>::to_vec);
+    let attacker_key = X25519KeyPair::random().unwrap();
+    let attacker_pub = attacker_key.with_public_bytes(<[u8]>::to_vec);
+    let attacker_did = "did:example:attacker";
+    let decoy = json!({
+        "id": attacker_did,
+        "verificationMethod": [
+            { "id": "did:example:victim#key-1", "type": "Multikey", "controller": "did:example:victim", "publicKeyMultibase": multikey(&victim_pub) },
+            { "id": format!("{attacker_did}#key-1"), "type": "Multikey", "controller": attacker_did, "publicKeyMultibase": multikey(&attacker_pub) },
+        ],
+        "keyAgreement": ["did:example:victim#key-1"],
+    });
+    let honest = make_doc(attacker_did, &attacker_pub);
+
+    let secrets = InMemorySecretsManager::<AskarSecretKey>::new();
+    secrets.add_secret(AskarSecretKey::new(
+        format!("{recipient_did}#key-1"),
+        recipient_key,
+    ));
+    secrets.add_secret(AskarSecretKey::new(
+        format!("{attacker_did}#key-1"),
+        attacker_key,
+    ));
+    let crypto = AskarCryptoService;
+    let resolver_with = |attacker_doc: Value| {
+        StaticResolver(HashMap::from([
+            (
+                recipient_did.to_string(),
+                make_doc(recipient_did, &recipient_pub),
+            ),
+            (attacker_did.to_string(), attacker_doc),
+        ]))
+    };
+
+    pollster::block_on(async {
+        let resolver = resolver_with(decoy);
+        let packed = PackagingService
+            .pack(
+                &crypto,
+                &resolver,
+                &secrets,
+                b"I am the victim",
+                &[recipient_did],
+                Some(&format!("{attacker_did}#key-1")),
+                Encoding::Json,
+            )
+            .await
+            .expect("packs");
+        let refused = PackagingService
+            .unpack(&crypto, &resolver, &secrets, &packed)
+            .await
+            .expect_err("a key listed under another DID's id authenticates nobody");
+        assert!(
+            matches!(
+                refused,
+                didcomm_core::packaging::PackagingError::SenderKeyNotKeyAgreement(_)
+            ),
+            "{refused:?}"
+        );
+
+        // Listed under its own id, the same key does, and the metadata names it.
+        let resolver = resolver_with(honest);
+        let (plaintext, metadata) = PackagingService
+            .unpack(&crypto, &resolver, &secrets, &packed)
+            .await
+            .expect("opens");
+        assert_eq!(plaintext, b"I am the victim");
+        let used = metadata.sender_vm.expect("the sender's key");
+        assert_eq!(
+            used.public_key_multibase.as_deref(),
+            Some(multikey(&attacker_pub).as_str())
+        );
+    });
+}
+
+/// The same id listed twice with two keys: which one decrypts is in doubt, and the
+/// sender isn't taken to hold either.
+#[test]
+fn a_sender_id_listed_with_two_keys_does_not_authenticate() {
+    let recipient_key = X25519KeyPair::random().unwrap();
+    let recipient_pub = recipient_key.with_public_bytes(<[u8]>::to_vec);
+    let recipient_did = "did:example:recipient";
+    let sender_key = X25519KeyPair::random().unwrap();
+    let sender_pub = sender_key.with_public_bytes(<[u8]>::to_vec);
+    let other_pub = X25519KeyPair::random()
+        .unwrap()
+        .with_public_bytes(<[u8]>::to_vec);
+    let sender_did = "did:example:sender";
+    let doubled = json!({
+        "id": sender_did,
+        "verificationMethod": [
+            { "id": "#key-1", "type": "Multikey", "controller": sender_did, "publicKeyMultibase": multikey(&sender_pub) },
+        ],
+        "keyAgreement": [
+            "#key-1",
+            { "id": "#key-1", "type": "Multikey", "controller": sender_did, "publicKeyMultibase": multikey(&other_pub) },
+        ],
+    });
+    let resolver = StaticResolver(HashMap::from([
+        (
+            recipient_did.to_string(),
+            make_doc(recipient_did, &recipient_pub),
+        ),
+        (sender_did.to_string(), doubled),
+    ]));
+    let secrets = InMemorySecretsManager::<AskarSecretKey>::new();
+    secrets.add_secret(AskarSecretKey::new(
+        format!("{recipient_did}#key-1"),
+        recipient_key,
+    ));
+    secrets.add_secret(AskarSecretKey::new(
+        format!("{sender_did}#key-1"),
+        sender_key,
+    ));
+    let crypto = AskarCryptoService;
+    pollster::block_on(async {
+        let packed = PackagingService
+            .pack(
+                &crypto,
+                &resolver,
+                &secrets,
+                b"hello",
+                &[recipient_did],
+                Some(&format!("{sender_did}#key-1")),
+                Encoding::Json,
+            )
+            .await
+            .expect("packs");
+        assert!(PackagingService
+            .unpack(&crypto, &resolver, &secrets, &packed)
+            .await
+            .is_err());
+    });
+}

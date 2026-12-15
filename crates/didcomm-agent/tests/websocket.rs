@@ -81,6 +81,7 @@ fn to_frame(packed: Vec<u8>) -> Message {
 
 /// The server; returns it, the pusher, and the ack receiver.
 async fn start_server() -> (Arc<Server>, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Value>) {
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
     let (push, to_push) = mpsc::channel(8);

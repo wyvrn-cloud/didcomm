@@ -388,18 +388,27 @@ fn client(guarded: bool) -> reqwest::Client {
         .redirect(redirect_policy())
         .no_proxy();
     let builder = if guarded {
-        builder.dns_resolver(didwebvh_rs::host_policy::guarded_dns_resolver_with(
-            std::sync::Arc::new(PublicAddresses),
-        ))
+        builder.dns_resolver(public_dns_resolver())
     } else {
         builder
     };
     builder.build().expect("the did:web HTTP client")
 }
 
+/// The DNS resolver a did:web is fetched through, for any other client that must
+/// connect only where strangers can't point it (didcomm-agent's POSTs, security
+/// review 2026-12, LIB-4): a name's public addresses only (none left is an error),
+/// then checked again by didwebvh-rs's `guarded_dns_resolver`. It isn't asked about
+/// a URL whose host is an IP address: check those with [`is_public`]. Build the
+/// client with `.no_proxy()` too, or a proxy resolves the name past it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn public_dns_resolver() -> std::sync::Arc<dyn reqwest::dns::Resolve> {
+    didwebvh_rs::host_policy::guarded_dns_resolver_with(std::sync::Arc::new(PublicAddresses))
+}
+
 /// Whether `ip` is on the public internet, by didwebvh-rs's table of ranges.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_public(ip: std::net::IpAddr) -> bool {
+pub fn is_public(ip: std::net::IpAddr) -> bool {
     HostPolicy::PublicOnly.check_host(&ip.to_string()).is_ok()
 }
 

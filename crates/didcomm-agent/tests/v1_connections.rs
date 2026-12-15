@@ -739,3 +739,36 @@ async fn a_service_remembers_whether_its_peer_names_its_key_as_a_bare_verkey() {
         serde_json::from_value(json!({"recipient_keys": [verkey], "routing_keys": [], "endpoint": "https://x.example"})).unwrap();
     assert!(!old.forward_to_verkey);
 }
+
+/// discover-features 2.0 over v1 (Aries RFC 0557), as Credo wallets ask it: answered
+/// with `disclosures` (v1's name for it), on the query's thread, with the v1
+/// protocols only -- not trust-ping 2.0, which is DIDComm v2's.
+#[tokio::test]
+async fn a_v1_discover_features_query_is_answered_with_v1_disclosures() {
+    let bob = start_bob().await;
+    let alice = alice();
+    let connection = alice
+        .accept_invitation(&bob.create_invitation("Bob").unwrap(), "Alice")
+        .await
+        .unwrap();
+    let disclosures = alice
+        .request(
+            &connection.id,
+            &json!({"@type": "did:sov:BzCbsNYhMrjHiqZDTUASHg;spec/discover-features/2.0/queries", "@id": "df-1",
+                "queries": [{"feature-type": "protocol", "match": "*"}, {"feature-type": "goal-code", "match": "*"}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(normalize_type(disclosures.message_type()), "https://didcomm.org/discover-features/2.0/disclosures");
+    assert_eq!(disclosures.message["~thread"]["thid"], "df-1");
+    let ids: Vec<&str> = disclosures.message["disclosures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"https://didcomm.org/trust_ping/1.0"), "{ids:?}");
+    assert!(ids.contains(&"https://didcomm.org/didexchange/1.1"), "{ids:?}");
+    assert!(ids.contains(&"https://didcomm.org/discover-features/2.0"), "{ids:?}");
+    assert!(!ids.contains(&"https://didcomm.org/trust-ping/2.0"), "{ids:?}");
+}

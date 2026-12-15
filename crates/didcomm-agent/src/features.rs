@@ -103,6 +103,18 @@ impl Features {
     }
 }
 
+impl Features {
+    /// [`disclose`](Self::disclose) for a DIDComm v1 `queries` message (Aries RFC 0557,
+    /// `queries` at the top): the protocols this agent speaks over v1. trust-ping 2.0
+    /// is DIDComm v2's alone and isn't told to a v1 peer.
+    pub fn disclose_v1(&self, queries: &Value) -> Vec<Value> {
+        self.disclose(queries)
+            .into_iter()
+            .filter(|d| d["id"] != TRUST_PING)
+            .collect()
+    }
+}
+
 /// discover-features 2.0 matching: `*` matches any run of characters (including none),
 /// everything else literally, so `*` alone matches everything and
 /// `https://didcomm.org/tictactoe/1.*` matches every 1.x version.

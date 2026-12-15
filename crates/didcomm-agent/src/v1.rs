@@ -29,6 +29,11 @@ pub const PROBLEM_REPORT_V1: &str = "https://didcomm.org/report-problem/1.0/prob
 pub const TRUST_PING_V1: &str = "https://didcomm.org/trust_ping/1.0";
 pub const TRUST_PING_V1_PING: &str = "https://didcomm.org/trust_ping/1.0/ping";
 pub const TRUST_PING_V1_RESPONSE: &str = "https://didcomm.org/trust_ping/1.0/ping_response";
+/// discover-features 2.0 as DIDComm v1 speaks it (Aries RFC 0557): the same `queries`,
+/// answered by `disclosures` (not v2's `disclose`), each with its fields at the top.
+pub const DISCOVER_FEATURES_V1_QUERIES: &str = "https://didcomm.org/discover-features/2.0/queries";
+pub const DISCOVER_FEATURES_V1_DISCLOSURES: &str =
+    "https://didcomm.org/discover-features/2.0/disclosures";
 /// The `typ` of a packed v1 message's protected header.
 pub const V1_TYP: &str = "JWM/1.0";
 /// The media type v1 messages are POSTed with (RFC 0025).

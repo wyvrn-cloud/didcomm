@@ -837,6 +837,15 @@ impl Agent {
     pub fn auto_reply(&self, received: &Received) -> Option<Value> {
         if received.version == DidcommVersion::V1 {
             let message_type = normalize_type(received.message_type());
+            if message_type == v1::DISCOVER_FEATURES_V1_QUERIES
+                && self.features.supports(features::DISCOVER_FEATURES)
+            {
+                let disclosures = self.features.disclose_v1(&received.message);
+                return Some(received.reply(
+                    v1::DISCOVER_FEATURES_V1_DISCLOSURES,
+                    json!({"disclosures": disclosures}),
+                ));
+            }
             return (message_type == v1::TRUST_PING_V1_PING
                 && self.features.supports(v1::TRUST_PING_V1)
                 && received.message["response_requested"] != false)

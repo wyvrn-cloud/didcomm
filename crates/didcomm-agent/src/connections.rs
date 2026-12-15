@@ -517,7 +517,10 @@ impl Agent {
                 self.forget_connection(&thid);
                 return Err(reply.into_problem());
             }
-            self.handle_connection_message(&reply).await?;
+            if let Err(e) = self.handle_connection_message(&reply).await {
+                self.forget_connection(&thid);
+                return Err(e);
+            }
         }
         Ok(self.connection(&thid).unwrap_or(connection))
     }
@@ -615,6 +618,21 @@ impl Agent {
                 )))
             }
         };
+        let (their_did, doc) = match self
+            .proven_peer(their_did, doc, received.sender_key.as_deref())
+            .await
+        {
+            Ok(proven) => proven,
+            Err(e) => {
+                return Ok(Some(problem(
+                    protocol,
+                    thid,
+                    &pthid,
+                    "request_not_accepted",
+                    &e.to_string(),
+                )))
+            }
+        };
         let their_service = self.v1_service_of_doc(&doc).await?;
 
         let my_did = self.v1_did();
@@ -641,7 +659,7 @@ impl Agent {
             protocol: Some(protocol.to_string()),
             invitation_id: Some(pthid),
             their_label: message["label"].as_str().map(str::to_string),
-            their_did: their_did.or_else(|| doc["id"].as_str().map(str::to_string)),
+            their_did,
             their_service: Some(their_service),
             my_did,
             invitation_key: Some(self.v1_verkey()),
@@ -684,8 +702,11 @@ impl Agent {
                 .map_err(|e| AgentError::Resolution(e.to_string()))?,
             _ => return Err(AgentError::Connection("response names no DID".into())),
         };
+        let (their_did, doc) = self
+            .proven_peer(their_did, doc, received.sender_key.as_deref())
+            .await?;
         let service = self.v1_service_of_doc(&doc).await?;
-        connection.their_did = their_did.or_else(|| doc["id"].as_str().map(str::to_string));
+        connection.their_did = their_did;
         connection.their_service = Some(service.clone());
         connection.state = ConnectionState::ResponseReceived;
         self.save_connection(&connection);
@@ -701,6 +722,71 @@ impl Agent {
         self.save_connection(&connection);
         Ok(())
     }
+}
+
+impl Agent {
+    /// The DID a v1 peer is known by on a connection, and the document its service
+    /// is read from: the DID its handshake names (`did`, else the document's `id`),
+    /// bound to what it proved (security review 2026-12 (re-review), ID-R1).
+    ///
+    /// A DID of a method this library resolves (`did:peer`, `did:key`, `did:jwk`,
+    /// `did:web`, `did:webvh`) is anyone's to look up, and a contact elsewhere may
+    /// have it: it is taken only when it resolves, to a document with a v1 service,
+    /// that lists the key the handshake was authcrypted with (`sender_key`). Its
+    /// service is then the resolved document's, never an attached one. Without
+    /// that the handshake is refused: a stranger can't name an existing contact's
+    /// DID, whether it is added before the connection or after.
+    ///
+    /// Any other DID (an unqualified Indy DID, `did:sov`, ...) is the connection's
+    /// own name for the peer, kept with the document it came with: nothing
+    /// resolves it, so no peer reached any other way is known by it.
+    pub(crate) async fn proven_peer(
+        &self,
+        claimed: Option<String>,
+        doc: Value,
+        sender_key: Option<&str>,
+    ) -> Result<(Option<String>, Value), AgentError> {
+        let Some(did) = claimed.or_else(|| doc["id"].as_str().map(str::to_string)) else {
+            return Ok((None, doc));
+        };
+        if !is_resolvable_method(&did) {
+            return Ok((Some(did), doc));
+        }
+        let unproven = |why: String| AgentError::Connection(format!("{did} is not proven: {why}"));
+        let resolved = self
+            .v1_messaging()
+            .resolver
+            .resolve(&did)
+            .await
+            .map_err(|e| unproven(format!("it doesn't resolve ({e})")))?;
+        let service = self
+            .v1_service_of_doc(&resolved)
+            .await
+            .map_err(|e| unproven(format!("its document has no v1 service ({e})")))?;
+        let Some(sender_key) = sender_key else {
+            return Err(unproven("the handshake was sent anonymously".into()));
+        };
+        if !service.recipient_keys.iter().any(|key| key == sender_key) {
+            return Err(unproven(
+                "the key the handshake was sent with isn't one of its keys".into(),
+            ));
+        }
+        Ok((Some(did), resolved))
+    }
+}
+
+/// Whether `did` is of a method this library resolves, so that whoever names it
+/// must prove it (see [`Agent::proven_peer`]).
+fn is_resolvable_method(did: &str) -> bool {
+    [
+        "did:peer:",
+        "did:key:",
+        "did:jwk:",
+        "did:web:",
+        "did:webvh:",
+    ]
+    .iter()
+    .any(|method| did.starts_with(method))
 }
 
 /// A v1 DID document of this agent's (`did`, a did:peer:2 it made), for `did_doc~attach`.

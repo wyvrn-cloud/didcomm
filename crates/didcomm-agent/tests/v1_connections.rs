@@ -705,3 +705,37 @@ async fn live_indicio_v1_connection_mediation_and_pickup() {
     }
     panic!("never picked up the message: {picked:?}");
 }
+
+/// A peer's v1 service records how the peer names its key, for the forward to its
+/// mediator: a Credo wallet's DID document holds it as `publicKeyBase58` (its
+/// mediator then routes only a bare verkey), a multikey or a `did:key` reference
+/// keeps the `did:key` form.
+#[tokio::test]
+async fn a_service_remembers_whether_its_peer_names_its_key_as_a_bare_verkey() {
+    let agent = alice();
+    let verkey = "2vdF95bzGtvZyLydc662YQEgAaLwJzo1WUFzya8zYhe7";
+    let routing = "did:key:z6MkiAGAFumGbXRwNPA4paPEnCvBUS8C4yG65Kb1ig8GYX9S#z6MkiAGAFumGbXRwNPA4paPEnCvBUS8C4yG65Kb1ig8GYX9S";
+    // A Credo wallet's did:peer:4 document, as it was seen on 2026-12-15.
+    let credo = json!({
+        "id": "did:peer:4zQmWallet",
+        "service": [{"id": "#inline-0", "serviceEndpoint": "https://mediator.example:3002",
+            "type": "did-communication", "priority": 0, "recipientKeys": ["#key-1"], "routingKeys": [routing]}],
+        "authentication": [{"id": "#key-1", "type": "Ed25519VerificationKey2018", "publicKeyBase58": verkey}],
+    });
+    let service = agent.v1_service_of_doc(&credo).await.unwrap();
+    assert_eq!(service.recipient_keys, vec![verkey.to_string()]);
+    assert!(service.forward_to_verkey);
+
+    let did_key = didcomm_agent::v1::verkey_to_did_key(verkey).unwrap();
+    let by_did_key = json!({
+        "id": "did:example:inline",
+        "service": [{"id": "#inline", "type": "did-communication", "serviceEndpoint": "https://mediator.example",
+            "recipientKeys": [format!("{did_key}#{}", did_key.trim_start_matches("did:key:"))], "routingKeys": [routing]}],
+    });
+    assert!(!agent.v1_service_of_doc(&by_did_key).await.unwrap().forward_to_verkey);
+
+    // Connections kept before the field existed read as a did:key.
+    let old: didcomm_agent::v1::V1Service =
+        serde_json::from_value(json!({"recipient_keys": [verkey], "routing_keys": [], "endpoint": "https://x.example"})).unwrap();
+    assert!(!old.forward_to_verkey);
+}

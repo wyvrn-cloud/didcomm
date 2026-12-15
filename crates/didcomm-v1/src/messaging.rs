@@ -75,6 +75,12 @@ pub struct Target {
     pub recipient_keys: Vec<String>,
     pub routing_keys: Vec<String>,
     pub endpoint: String,
+    /// Name the recipient in the forward to its mediator as a bare verkey rather
+    /// than a `did:key`: as the recipient names its own key. Mediators match a
+    /// forward's `to` as text: a Credo mediator only against bare verkeys, an
+    /// ACA-Py one (a public one tested 2026-12-15 among them) against the text the key was
+    /// registered as, which is a `did:key` from anyone who names keys so.
+    pub forward_to_verkey: bool,
 }
 
 /// Either a DID to resolve, or an already-resolved [`Target`] (e.g. cached from an
@@ -134,6 +140,10 @@ async fn did_to_target(resolver: &dyn DIDResolver, did: &str) -> Result<Target, 
         .find_map(|s| s.didcomm_v1_endpoint())
         .ok_or_else(|| V1MessagingError::NoV1Service(did.to_string()))?;
 
+    let forward_to_verkey = service
+        .recipient_keys
+        .first()
+        .is_some_and(|key_ref| names_key_as_verkey(&doc, key_ref));
     let mut recipient_keys = Vec::with_capacity(service.recipient_keys.len());
     for recipient_key in &service.recipient_keys {
         recipient_keys.push(vm_ref_to_v1_kid(resolver, &doc, recipient_key).await?);
@@ -153,7 +163,22 @@ async fn did_to_target(resolver: &dyn DIDResolver, did: &str) -> Result<Target, 
         recipient_keys,
         routing_keys,
         endpoint,
+        forward_to_verkey,
     })
+}
+
+/// Whether `doc` names the key `key_ref` points at as a bare base58 verkey: the
+/// reference is one (not a `did:key`), or the method it names holds the key as
+/// `publicKeyBase58` (as Credo's DID documents do), not as a multikey or JWK.
+fn names_key_as_verkey(doc: &DidDocument, key_ref: &str) -> bool {
+    if !key_ref.contains(':') && !key_ref.starts_with('#') {
+        return true;
+    }
+    let is_local = key_ref.starts_with('#') || key_ref.split('#').next() == Some(doc.id.as_str());
+    is_local
+        && doc
+            .dereference_verification_method(key_ref)
+            .is_some_and(|vm| vm.public_key_base58.is_some())
 }
 
 fn kid_to_public_key(kid: &str) -> Result<Ed25519KeyPair, V1MessagingError> {
@@ -162,23 +187,29 @@ fn kid_to_public_key(kid: &str) -> Result<Ed25519KeyPair, V1MessagingError> {
 }
 
 /// A `routing/1.0/forward` of `message` to the key `to` (a bare base58 verkey), which
-/// it names as a `did:key`: RFC 0094 shows a bare verkey, but ACA-Py mediators
-/// (Indicio's public one among them) only route a `did:key` -- a bare verkey `to` is
-/// accepted and silently dropped -- and every mediator that reads either accepts this.
-fn forward_wrap(to: &str, message: &[u8]) -> Result<Vec<u8>, V1MessagingError> {
+/// it names as a bare verkey (`as_verkey`) or a `did:key`. RFC 0094 shows a bare
+/// verkey. Mediators match `to` as text and drop a forward they don't recognise
+/// with a 200: a Credo mediator only knows bare verkeys, an ACA-Py one (a
+/// public one, tested 2026-12-15) the text the key was registered as. So `to` is
+/// named as the recipient names its own key ([`Target::forward_to_verkey`]).
+fn forward_wrap(to: &str, as_verkey: bool, message: &[u8]) -> Result<Vec<u8>, V1MessagingError> {
     let message_json: Value = serde_json::from_slice(message)?;
     let to_bytes = crate::decode_verkey(to)?;
-    let to_did_key = format!(
-        "did:key:z{}",
-        multibase::encode_base58btc(didcomm_multiformats::multicodec::wrap(
-            didcomm_multiformats::multicodec::ED25519_PUB,
-            &to_bytes
-        ))
-    );
+    let to = if as_verkey {
+        multibase::encode_base58btc(&to_bytes)
+    } else {
+        format!(
+            "did:key:z{}",
+            multibase::encode_base58btc(didcomm_multiformats::multicodec::wrap(
+                didcomm_multiformats::multicodec::ED25519_PUB,
+                &to_bytes
+            ))
+        )
+    };
     let forward = json!({
         "@id": uuid::Uuid::new_v4().to_string(),
         "@type": "https://didcomm.org/routing/1.0/forward",
-        "to": to_did_key,
+        "to": to,
         "msg": message_json,
     });
     Ok(serde_json::to_vec(&forward)?)
@@ -249,11 +280,14 @@ impl<S: SecretsManager<SecretKey = V1SecretKey>> V1DIDCommMessaging<S> {
 
         if !target.routing_keys.is_empty() {
             let mut forward_to = target.recipient_keys[0].clone();
+            // The recipient's key as it names it; a mediator's (further hops) as a did:key.
+            let mut as_verkey = target.forward_to_verkey;
             for routing_key in &distinct_routing_keys(&target.routing_keys)? {
-                let wrapped = forward_wrap(&forward_to, &packed)?;
+                let wrapped = forward_wrap(&forward_to, as_verkey, &packed)?;
                 let key = kid_to_public_key(routing_key)?;
                 packed = self.packaging.pack(&[key], None, &wrapped)?;
                 forward_to = routing_key.clone();
+                as_verkey = false;
             }
         }
 

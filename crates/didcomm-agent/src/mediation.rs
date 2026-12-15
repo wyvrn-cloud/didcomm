@@ -287,10 +287,16 @@ impl Agent {
         mediation: &V1Mediation,
         verkeys: &[String],
     ) -> Result<(), AgentError> {
+        // Each key as a did:key and as a bare verkey: a mediator that matches a
+        // forward's `to` as text (a public ACA-Py one does, against the text the key
+        // was registered as) then routes a forward naming it either way -- Credo
+        // senders name it bare, ACA-Py ones as a did:key. One that reads both as the
+        // same key (Wyvrn's, Credo's, current ACA-Py) holds it once.
         let updates: Vec<Value> = verkeys
             .iter()
-            .filter_map(|k| verkey_to_did_key(k).ok())
-            .map(|did_key| json!({"recipient_key": did_key, "action": "add"}))
+            .filter_map(|k| verkey_to_did_key(k).ok().map(|did_key| [did_key, k.clone()]))
+            .flatten()
+            .map(|key| json!({"recipient_key": key, "action": "add"}))
             .collect();
         let update = json!({"@type": KEYLIST_UPDATE_V1, "updates": updates});
         let response = self.request(&mediation.connection_id, &update).await?;
@@ -301,18 +307,25 @@ impl Agent {
             });
         }
         for verkey in verkeys {
-            let result = response.message["updated"]
+            // Taken in either form is taken.
+            let results: Vec<&str> = response.message["updated"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|u| {
+                .filter(|u| {
                     u["recipient_key"]
                         .as_str()
                         .and_then(verkey_from_key_ref)
                         .as_deref()
                         == Some(verkey.as_str())
                 })
-                .and_then(|u| u["result"].as_str())
+                .filter_map(|u| u["result"].as_str())
+                .collect();
+            let result = results
+                .iter()
+                .find(|r| **r == "success" || **r == "no_change")
+                .or(results.first())
+                .copied()
                 .unwrap_or("missing from keylist-update-response")
                 .to_string();
             if result != "success" && result != "no_change" {

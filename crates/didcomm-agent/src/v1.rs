@@ -57,6 +57,11 @@ pub struct V1Service {
     #[serde(default)]
     pub routing_keys: Vec<String>,
     pub endpoint: String,
+    /// The peer names its key as a bare verkey (not a `did:key`), so forwards to it
+    /// name it so too ([`Target::forward_to_verkey`]). Absent from connections kept
+    /// before 2026-12-15: a `did:key`, as everything was then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_to_verkey: bool,
 }
 
 impl V1Service {
@@ -65,6 +70,7 @@ impl V1Service {
             recipient_keys: self.recipient_keys.clone(),
             routing_keys: self.routing_keys.clone(),
             endpoint: self.endpoint.clone(),
+            forward_to_verkey: self.forward_to_verkey,
         }
     }
 }
@@ -115,6 +121,19 @@ fn verkey_of_method(method: &Value) -> Option<String> {
     (bytes.len() == 32).then(|| multibase::encode_base58btc(bytes))
 }
 
+/// Whether `doc` names the key `key_ref` points at as a bare base58 verkey: the
+/// reference is one (an old-style `recipientKeys` entry, not a `did:key`), or the
+/// method it names in `doc` holds the key as `publicKeyBase58` (as Credo's DID
+/// documents do), not as a multikey or JWK. See [`V1Service::forward_to_verkey`].
+fn names_key_as_verkey(doc: &Value, key_ref: &str) -> bool {
+    if !key_ref.contains(':') && !key_ref.starts_with('#') {
+        return true;
+    }
+    let doc_did = doc["id"].as_str().unwrap_or_default();
+    (key_ref.starts_with('#') || did_of(key_ref) == doc_did)
+        && find_method(doc, key_ref).is_some_and(|m| m["publicKeyBase58"].is_string())
+}
+
 /// A verification method of `doc` by id, matching relative (`#key-1`) and absolute
 /// (`did:...#key-1`) spellings on either side. Looks in `verificationMethod` and, for
 /// legacy documents, `publicKey`.
@@ -160,11 +179,13 @@ impl Agent {
                 recipient_keys: vec![self.v1_verkey()],
                 routing_keys: m.routing_keys,
                 endpoint: m.endpoint,
+                forward_to_verkey: false,
             },
             None => V1Service {
                 recipient_keys: vec![self.v1_verkey()],
                 routing_keys: vec![],
                 endpoint: self.endpoint().to_string(),
+                forward_to_verkey: false,
             },
         }
     }
@@ -263,6 +284,9 @@ impl Agent {
                 .ok_or_else(|| AgentError::NoV1Service(did.clone()))?
                 .to_string(),
         };
+        let forward_to_verkey = service["recipientKeys"][0]
+            .as_str()
+            .is_some_and(|key_ref| names_key_as_verkey(doc, key_ref));
         let mut recipient_keys = Vec::new();
         for key_ref in service["recipientKeys"]
             .as_array()
@@ -285,6 +309,7 @@ impl Agent {
             recipient_keys,
             routing_keys,
             endpoint,
+            forward_to_verkey,
         })
     }
 

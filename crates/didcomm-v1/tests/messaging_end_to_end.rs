@@ -64,6 +64,53 @@ fn doc_with_v1_service(
     })
 }
 
+/// A recipient whose DID document holds its key as `publicKeyBase58` (as Credo's
+/// do) is named in the forward as a bare verkey: a Credo mediator routes no other
+/// form (it drops a `did:key` with a 200).
+#[test]
+fn a_recipient_naming_its_key_in_base58_is_forwarded_to_as_a_bare_verkey() {
+    let recipient_key = Ed25519KeyPair::random().unwrap();
+    let recipient_pub = recipient_key.with_public_bytes(<[u8]>::to_vec);
+    let recipient_kid = multibase::encode_base58btc(&recipient_pub);
+    let recipient_did = "did:example:credo-wallet";
+    let mediator_key = Ed25519KeyPair::random().unwrap();
+    let mediator_pub = mediator_key.with_public_bytes(<[u8]>::to_vec);
+    let mediator_did = "did:example:mediator";
+
+    let mut recipient_doc = doc_with_v1_service(
+        recipient_did,
+        &recipient_pub,
+        "https://mediator.example/inbox",
+        &[&format!("{mediator_did}#key-1")],
+    );
+    // Credo's shape: an Ed25519VerificationKey2018 with publicKeyBase58, under
+    // `authentication`.
+    recipient_doc["authentication"] = json!([{
+        "id": "#key-1",
+        "type": "Ed25519VerificationKey2018",
+        "controller": recipient_did,
+        "publicKeyBase58": recipient_kid,
+    }]);
+    recipient_doc.as_object_mut().unwrap().remove("verificationMethod");
+    let mut docs = HashMap::new();
+    docs.insert(recipient_did.to_string(), recipient_doc);
+    docs.insert(
+        mediator_did.to_string(),
+        doc_with_v1_service(mediator_did, &mediator_pub, "https://mediator.example/inbox", &[]),
+    );
+    let secrets = InMemorySecretsManager::<V1SecretKey>::new();
+    secrets.add_secret(V1SecretKey::new(mediator_key));
+    let dmp = V1DIDCommMessaging::new(secrets, Box::new(StaticResolver(docs)));
+
+    pollster::block_on(async {
+        let message = serde_json::to_vec(&json!({"@type": "https://didcomm.org/basicmessage/1.0/message", "content": "hi"})).unwrap();
+        let packed = dmp.pack(&message, PackTo::Did(recipient_did), None).await.expect("packs");
+        let forward = dmp.unpack(&packed.message).await.expect("mediator unpacks").message().unwrap();
+        assert_eq!(forward["@type"], "https://didcomm.org/routing/1.0/forward");
+        assert_eq!(forward["to"], recipient_kid);
+    });
+}
+
 #[test]
 fn wraps_in_a_routing_1_0_forward_message_when_there_is_a_mediator() {
     let recipient_key = Ed25519KeyPair::random().unwrap();
@@ -124,7 +171,7 @@ fn wraps_in_a_routing_1_0_forward_message_when_there_is_a_mediator() {
         assert_eq!(unpacked_by_mediator.recipient_kid, mediator_kid);
         let forward = unpacked_by_mediator.message().unwrap();
         assert_eq!(forward["@type"], "https://didcomm.org/routing/1.0/forward");
-        // As a did:key: the only form ACA-Py mediators route.
+        // As a did:key: the recipient's document names its key as a multikey.
         assert_eq!(
             forward["to"],
             format!("did:key:{}", multikey(&recipient_pub))
@@ -164,6 +211,7 @@ fn routing_keys_are_capped_and_deduplicated() {
             recipient_keys: vec![recipient_kid.clone()],
             routing_keys,
             endpoint: "http://mediator.example/".into(),
+            forward_to_verkey: false,
         })
     };
     let message = serde_json::to_vec(
